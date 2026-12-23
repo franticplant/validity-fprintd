@@ -1,0 +1,712 @@
+Subject: [PATCH] parse replies strictly
+
+Replies about matches, stored prints, scans and the encrypted connection are
+read whole into named fields before use. One that is cut short or contradicts
+itself ends the session instead of being retried. The handshake must finish.
+---
+--- a/validitysensor/db.py
++++ b/validitysensor/db.py
+@@ -4,7 +4,8 @@
+ 
+ from .blobs import db_write_enable
+ from .flash import call_cleanups
+-from .sid import SidIdentity, sid_from_bytes
++from . import replies
++from .sid import SidIdentity
+ from .tls import tls
+ from .util import assert_status
+ from .fingerprint_constants import finger_names
+@@ -38,64 +39,30 @@
+ 
+ 
+ def parse_user_storage(rsp: bytes):
+-    rc, = unpack('<H', rsp[:2])
+-
+-    if rc == 0x04b3:
++    if replies.status(rsp) == replies.NOT_FOUND:
+         return None
+ 
+-    assert_status(rsp[:2])
+-    rsp = rsp[2:]
+-
+-    hdr, rsp = rsp[:8], rsp[8:]
+-    recid, usercnt, namesz, unknwn = unpack('<HHHH', hdr)
+-    usrtab, rsp = rsp[:4 * usercnt], rsp[4 * usercnt:]
+-    name, rsp = rsp[:namesz], rsp[namesz:]
+-
+-    if len(rsp) > 0:
+-        raise Exception('Junk at the end of the storage info response: %s' % rsp.hex())
+-
+-    storage = UserStorage(recid, name)
+-
+-    while len(usrtab) > 0:
+-        rec, usrtab = usrtab[:4], usrtab[4:]
+-        urid, valsz = unpack('<HH', rec)
+-        storage.users += [{'dbid': urid, 'valueSize': valsz}]
+-
++    assert_status(rsp)
++    reply = replies.storage(rsp)
++    storage = UserStorage(reply.dbid, reply.name)
++    storage.users = [{'dbid': dbid, 'valueSize': size} for dbid, size in reply.users]
+     return storage
+ 
+ 
+-def parse_identity(b: bytes):
+-    t, b = b[:4], b[4:]
+-    t, = unpack('<L', t)
+-
+-    if t == 3:
+-        l, b = b[:4], b[4:]
+-        l, = unpack('<L', l)
+-        return sid_from_bytes(b[:l])
+-
+-    raise Exception('Don' 't know how to handle identity type %d' % t)
+-
+-
+ def parse_user(rsp: bytes):
+-    assert_status(rsp[:2])
+-    rsp = rsp[2:]
++    assert_status(rsp)
++    reply = replies.user(rsp)
+ 
+-    hdr, rsp = rsp[:8], rsp[8:]
+-    recid, fingercnt, unknwn, identitysz = unpack('<HHHH', hdr)
+-    fingertab, rsp = rsp[:8 * fingercnt], rsp[8 * fingercnt:]
+-    identity, rsp = rsp[:identitysz], rsp[identitysz:]
+-
+-    if len(rsp) > 0:
+-        raise Exception('Junk at the end of the user info response: %s' % rsp.hex())
+-
+-    identity = parse_identity(identity)
+-    user = User(recid, identity)
+-
+-    while len(fingertab) > 0:
+-        rec, fingertab = fingertab[:8], fingertab[8:]
+-        frid, subtype, stgid, valsz = unpack('<HHHH', rec)
+-        user.fingers += [{'dbid': frid, 'subtype': subtype, 'storage': stgid, 'valueSize': valsz}]
++    if reply.identity_type != 3:
++        raise Exception('Don' 't know how to handle identity type %d' % reply.identity_type)
+ 
++    user = User(reply.dbid, SidIdentity(*replies.sid(reply.identity)))
++    user.fingers = [{
++        'dbid': f.dbid,
++        'subtype': f.subtype,
++        'storage': f.storage,
++        'valueSize': f.value_size
++    } for f in reply.fingers]
+     return user
+ 
+ 
+@@ -164,9 +131,7 @@
+         data = identity_to_bytes(identity)
+ 
+         rsp = tls.cmd(pack('<BHHH', 0x4a, 0, stg.dbid, len(data)) + data)
+-        rc, = unpack('<H', rsp[:2])
+-
+-        if rc == 0x04b3:
++        if replies.status(rsp) == replies.NOT_FOUND:
+             return None
+         else:
+             return parse_user(rsp)
+@@ -176,8 +141,7 @@
+         assert_status(rsp)
+ 
+         rec = DbRecord()
+-        rec.dbid, rec.type, rec.storage, sz = unpack('<xxHHHHxx', rsp[:12])
+-        rec.value = rsp[12:12 + sz]
++        rec.dbid, rec.type, rec.storage, rec.value = replies.record(rsp)
+ 
+         return rec
+ 
+@@ -186,12 +150,8 @@
+         assert_status(rsp)
+ 
+         rec = DbRecord()
+-        rec.dbid, rec.type, rec.storage, sz, cnt = unpack('<xxHHHHHxx', rsp[:14])
+-        rsp = rsp[14:]
+-        rec.children = []
+-        for i in range(0, cnt):
+-            dbid, typ = unpack('<HH', rsp[i * 4:i * 4 + 4])
+-            rec.children += [{'dbid': dbid, 'type': typ}]
++        rec.dbid, rec.type, rec.storage, found = replies.children(rsp)
++        rec.children = [{'dbid': dbid, 'type': typ} for dbid, typ in found]
+ 
+         return rec
+ 
+@@ -216,7 +176,7 @@
+         try:
+             rsp = tls.cmd(pack('<BHHHH', 0x47, parent, typ, storage, len(data)) + data)
+             assert_status(rsp)
+-            recid, = unpack('<H', rsp[2:])
++            recid = replies.new_record(rsp)
+         finally:
+             call_cleanups()
+         return recid
+--- a/validitysensor/replies.py
++++ b/validitysensor/replies.py
+@@ -0,0 +1,249 @@
++"""Strict parsers for what the sensor sends.
++
++Each one reads a whole reply into named fields before anything acts on it.
++A reply that is cut short, has bytes left over, or contradicts itself raises
++MalformedReply. That is never retried: the session with the sensor ends.
++"""
++
++import typing
++from struct import Struct
++
++NOT_FOUND = 0x04b3
++
++
++class MalformedReply(Exception):
++    pass
++
++
++class Reader:
++    def __init__(self, data: bytes, what: str):
++        self.data = bytes(data)
++        self.what = what
++
++    def fail(self, why: str) -> typing.NoReturn:
++        raise MalformedReply('%s: %s' % (self.what, why))
++
++    def take(self, size: int) -> bytes:
++        if size > len(self.data):
++            self.fail('%d bytes expected, %d left' % (size, len(self.data)))
++        taken, self.data = self.data[:size], self.data[size:]
++        return taken
++
++    def unpack(self, fmt: str) -> tuple:
++        s = Struct(fmt)
++        return s.unpack(self.take(s.size))
++
++    def number(self, fmt: str) -> int:
++        return self.unpack(fmt)[0]
++
++    def rest(self) -> bytes:
++        return self.take(len(self.data))
++
++    def end(self):
++        if self.data:
++            self.fail('%d unexpected bytes at the end' % len(self.data))
++
++
++class Storage(typing.NamedTuple):
++    dbid: int
++    name: bytes
++    users: typing.List[typing.Tuple[int, int]]  # record, value size
++
++
++class Finger(typing.NamedTuple):
++    dbid: int
++    subtype: int
++    storage: int
++    value_size: int
++
++
++class UserRecord(typing.NamedTuple):
++    dbid: int
++    identity_type: int
++    identity: bytes
++    fingers: typing.List[Finger]
++
++
++class Record(typing.NamedTuple):
++    dbid: int
++    type: int
++    storage: int
++    value: bytes
++
++
++class Children(typing.NamedTuple):
++    dbid: int
++    type: int
++    storage: int
++    children: typing.List[typing.Tuple[int, int]]  # record, type
++
++
++class Scan(typing.NamedTuple):
++    x: int
++    y: int
++    w1: int
++    w2: int
++    error: int
++
++
++class Match(typing.NamedTuple):
++    user: int
++    subtype: int
++    hash: bytes
++
++
++class Enrollment(typing.NamedTuple):
++    header: typing.Optional[bytes]
++    template: typing.Optional[bytes]
++    tid: typing.Optional[bytes]
++
++
++def status(rsp: bytes) -> int:
++    return Reader(rsp, 'status').number('<H')
++
++
++def body(rsp: bytes, what: str) -> Reader:
++    """What follows the status, which the caller has checked."""
++    r = Reader(rsp, what)
++    r.take(2)
++    return r
++
++
++def sized_body(rsp: bytes, what: str, fmt: str) -> Reader:
++    """The same for replies that state their length."""
++    r = body(rsp, what)
++    size = r.number(fmt)
++    if size != len(r.data):
++        r.fail('says %d bytes, has %d' % (size, len(r.data)))
++    return r
++
++
++def storage(rsp: bytes) -> Storage:
++    r = body(rsp, 'storage')
++    dbid, count, name_size, _ = r.unpack('<HHHH')
++    users = [r.unpack('<HH') for _ in range(count)]
++    name = r.take(name_size)
++    r.end()
++    return Storage(dbid, name, users)
++
++
++def user(rsp: bytes) -> UserRecord:
++    r = body(rsp, 'user')
++    dbid, count, _, identity_size = r.unpack('<HHHH')
++    fingers = [Finger(*r.unpack('<HHHH')) for _ in range(count)]
++    identity = Reader(r.take(identity_size), 'identity')
++    r.end()
++    return UserRecord(dbid, identity.number('<L'), identity.rest(), fingers)
++
++
++def sid(data: bytes) -> typing.Tuple[int, int, typing.Tuple[int, ...]]:
++    """Revision, authority, and the numbers after it. Zeros follow the SID."""
++    outer = Reader(data, 'user ID')
++    r = Reader(outer.take(outer.number('<L')), 'user ID')
++    revision, count = r.unpack('BB')
++    authority = int.from_bytes(r.take(6), 'big')
++    numbers = r.unpack('<%dL' % count)
++    r.end()
++    return revision, authority, numbers
++
++
++def record(rsp: bytes) -> Record:
++    r = body(rsp, 'record')
++    dbid, typ, stg, size = r.unpack('<HHHHxx')
++    return Record(dbid, typ, stg, r.take(size))
++
++
++def children(rsp: bytes) -> Children:
++    r = body(rsp, 'record list')
++    dbid, typ, stg, _, count = r.unpack('<HHHHHxx')
++    return Children(dbid, typ, stg, [r.unpack('<HH') for _ in range(count)])
++
++
++def new_record(rsp: bytes) -> int:
++    r = body(rsp, 'new record')
++    dbid = r.number('<H')
++    r.end()
++    return dbid
++
++
++def interrupt(data: bytes) -> bytes:
++    if len(data) < 1 or (data[0] == 3 and len(data) < 3):
++        raise MalformedReply('interrupt: cut short: %s' % data.hex())
++    return data
++
++
++def scan(rsp: bytes) -> typing.Optional[Scan]:
++    """None when the sensor has no result, which is a failed scan, not a bad reply."""
++    r = sized_body(rsp, 'scan', '<L')
++    if not r.data:
++        return None
++    result = Scan(*r.unpack('<HHHHL'))
++    r.end()
++    return result
++
++
++def enrollment_key(rsp: bytes) -> int:
++    r = body(rsp, 'enrollment key')
++    key = r.number('<L')
++    r.end()
++    return key
++
++
++def match(rsp: bytes) -> Match:
++    r = sized_body(rsp, 'match', '<H')
++    fields = {}
++    while r.data:
++        tag, size = r.unpack('<HH')
++        if tag in fields:
++            r.fail('field %d twice' % tag)
++        fields[tag] = r.take(size)
++    if not {1, 3, 4} <= set(fields):
++        r.fail('fields missing, has %s' % sorted(fields))
++    usr, subtype = Reader(fields[1], 'matched user'), Reader(fields[3], 'matched finger')
++    result = Match(usr.number('<L'), subtype.number('<H'), fields[4])
++    usr.end()
++    subtype.end()
++    return result
++
++
++def enrollment(rsp: bytes) -> Enrollment:
++    head = 0x38  # comes before each part; its first four bytes are tag and size
++    r = sized_body(rsp, 'enrollment', '<H')
++    parts = {}
++    while r.data:
++        magic = r.take(head)
++        tag, size = Struct('<HH').unpack(magic[:4])
++        if tag in parts:
++            r.fail('part %d twice' % tag)
++        parts[tag] = (magic, r.take(size))
++    header, template, tid = parts.get(1), parts.get(0), parts.get(3)
++    return Enrollment(
++        header and header[1], template and template[0] + template[1], tid and tid[1])
++
++
++def tls_records(rsp: bytes) -> typing.List[typing.Tuple[int, bytes]]:
++    r = Reader(rsp, 'encrypted reply')
++    records = []
++    while r.data:
++        kind, major, minor, size = r.unpack('>BBBH')
++        if (major, minor) != (3, 3):
++            r.fail('TLS version %d.%d' % (major, minor))
++        records.append((kind, r.take(size)))
++    return records
++
++
++class ServerHello(typing.NamedTuple):
++    random: bytes
++    session: bytes
++
++
++def server_hello(data: bytes) -> ServerHello:
++    r = Reader(data, 'server hello')
++    version = r.number('>H')
++    random = r.take(0x20)
++    session = r.take(r.number('B'))
++    suite, compression = r.unpack('>HB')
++    r.end()
++    if (version, suite, compression) != (0x0303, 0xc005, 0):
++        r.fail('version %04x, cipher %04x, compression %d' % (version, suite, compression))
++    return ServerHello(random, session)
+--- a/validitysensor/sensor.py
++++ b/validitysensor/sensor.py
+@@ -18,6 +18,7 @@
+ from .table_types import SensorTypeInfo, SensorCaptureProg
+ from .tls import tls
+ from .usb import usb, CancelledException
++from . import replies
+ from .util import assert_status, unhex
+ 
+ # TODO: this should be specific to an individual device (system may have more than one sensor)
+@@ -717,17 +718,11 @@
+                     break
+ 
+             res = get_prg_status2()
+-
+             assert_status(res)
+-            res = res[2:]
+-
+-            l, res = res[:4], res[4:]
+-            l, = unpack('<L', l)
+-
+-            if l != len(res):
+-                raise Exception('Response size does not match %d != %d', l, len(res))
+-
+-            x, y, w1, w2, error = unpack('<HHHHL', res)
++            scan = replies.scan(res)
++            if scan is None:
++                raise Exception('Scanning problem: no result')
++            x, y, w1, w2, error = scan
+ 
+             if error != 0:
+                 raise Exception('Scanning problem: %04x' % error)
+@@ -740,7 +735,7 @@
+     def enrollment_update_start(self, key: int) -> int:
+         rsp = tls.app(pack('<BLL', 0x68, key, 0))
+         assert_status(rsp)
+-        new_key, = unpack('<L', rsp[2:])
++        new_key = replies.enrollment_key(rsp)
+ 
+         usb.wait_int()
+ 
+@@ -761,7 +756,7 @@
+         finally:
+             call_cleanups()
+ 
+-        return rsp[2:]
++        return rsp
+ 
+     def append_new_image(self, prev: bytes):
+         self.enrollment_update(prev)
+@@ -770,29 +765,7 @@
+ 
+         res = self.enrollment_update(prev)
+ 
+-        l, res = res[:2], res[2:]
+-        l, = unpack('<H', l)
+-        if l != len(res):
+-            raise Exception('Response size does not match %d != %d', l, len(res))
+-
+-        magic_len = 0x38  # hardcoded in the DLL
+-        template = header = tid = None
+-
+-        while len(res) > 0:
+-            tag, l = unpack('<HH', res[:4])
+-
+-            if tag == 0:
+-                template = res[:magic_len + l]
+-            elif tag == 1:
+-                header = res[magic_len:magic_len + l]
+-            elif tag == 3:
+-                tid = res[magic_len:magic_len + l]
+-            else:
+-                logging.warning('Ignoring unknown tag %x' % tag)
+-
+-            res = res[magic_len + l:]
+-
+-        return header, template, tid
++        return replies.enrollment(res)
+ 
+     def make_finger_data(self, subtype: int, template: bytes, tid: bytes):
+         template = pack('<HH', 1, len(template)) + template
+@@ -838,7 +811,7 @@
+                 if tid:
+                     break
+ 
+-            except usb_core.USBError as e:
++            except (usb_core.USBError, replies.MalformedReply) as e:
+                 raise e
+             except CancelledException as e:
+                 glow_end_scan()
+@@ -853,15 +826,6 @@
+         self.enrollment_update_end()  # done twice for some reason
+         return do_create_finger(template, tid)
+ 
+-    def parse_dict(self, x: bytes):
+-        rc = {}
+-
+-        while len(x) > 0:
+-            (t, l), x = unpack('<HH', x[:4]), x[4:]
+-            rc[t], x = x[:l], x[l:]
+-
+-        return rc
+-
+     def match_finger(self) -> typing.Tuple[int, int, bytes]:
+         try:
+             stg_id = 0  # match against any storage
+@@ -877,19 +841,7 @@
+             # get results
+             rsp = tls.app(unhexlify('6000000000'))
+             assert_status(rsp)
+-            rsp = rsp[2:]
+-
+-            (l, ), rsp = unpack('<H', rsp[:2]), rsp[2:]
+-            if l != len(rsp):
+-                raise Exception('Response size does not match')
+-
+-            rsp = self.parse_dict(rsp)
+-
+-            usrid, subtype, hsh = rsp[1], rsp[3], rsp[4]
+-            usrid, = unpack('<L', usrid)
+-            subtype, = unpack('<H', subtype)
+-
+-            return usrid, subtype, hsh
++            return replies.match(rsp)
+         finally:
+             # cleanup, ignore any errors
+             tls.app(unhexlify('6200000000'))
+@@ -900,7 +852,7 @@
+                 glow_start_scan()
+                 self.capture(CaptureMode.IDENTIFY)
+                 break
+-            except usb_core.USBError as e:
++            except (usb_core.USBError, replies.MalformedReply) as e:
+                 raise e
+             except CancelledException as e:
+                 glow_end_scan()
+--- a/validitysensor/tls.py
++++ b/validitysensor/tls.py
+@@ -12,6 +12,8 @@
+ from cryptography.hazmat.primitives.asymmetric.utils import Prehashed
+ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+ 
++from . import replies
++from .replies import MalformedReply
+ from .usb import usb, Usb
+ from .util import unhex
+ 
+@@ -101,6 +103,7 @@
+     def reset(self):
+         self.secure_rx = False
+         self.secure_tx = False
++        self.connected = False
+ 
+     # Info about the host computer
+     def set_hwkey(self, product_name: str, serial_number: str):
+@@ -123,6 +126,7 @@
+     def open(self):
+         self.secure_rx = False
+         self.secure_tx = False
++        self.connected = False
+ 
+         self.handshake_hash = sha256()
+ 
+@@ -137,6 +141,8 @@
+             self.make_change_cipher_spec() + self.make_handshake(self.make_finish()))
+ 
+         self.parse_tls_response(rsp)
++        if not self.connected:
++            raise MalformedReply('The sensor did not finish the handshake')
+ 
+     def trace(self, s: str):
+         if self.trace_enabled:
+@@ -162,6 +168,8 @@
+         self.decryption_key = key_block[0x60:0x60 + 0x20]
+ 
+     def decrypt(self, c: bytes):
++        if len(c) < 0x20 or len(c) % 0x10:
++            raise MalformedReply('Encrypted data of %d bytes' % len(c))
+         iv, c = c[:0x10], c[0x10:]
+         cipher = Cipher(algorithms.AES(self.decryption_key), modes.CBC(iv), backend=crypto_backend)
+         decryptor = cipher.decryptor()
+@@ -184,8 +192,8 @@
+         hdr = pack('>BBBH', t, 3, 3, len(b))
+         sig = hmac.new(self.validation_key, hdr + b, sha256).digest()
+ 
+-        if sig != hs:
+-            raise Exception('Packet signature validation check failed')
++        if not hmac.compare_digest(sig, hs):
++            raise MalformedReply('Packet signature validation check failed')
+ 
+         self.trace('<tls< %02x: %s' % (t, hexlify(b).decode()))
+         return b
+@@ -229,28 +237,7 @@
+         return self.with_neg_hdr(0x0f, b)
+ 
+     def handle_server_hello(self, p: bytes):
+-        if p[:2] != unhexlify('0303'):
+-            raise Exception('unexpected TLS version %s' % hexlify(p[:2]).decode())
+-
+-        p = p[2:]
+-
+-        self.server_random, p = p[:0x20], p[0x20:]
+-        l = p[0]
+-        self.server_sessid, p = p[1:1 + l], p[1 + l:]
+-
+-        (suite, ), p = unpack('>H', p[:2]), p[2:]
+-
+-        if suite != 0xc005:
+-            raise Exception('Server accepted unsupported cipher suite %04x' % suite)
+-
+-        if p[0] != 0:
+-            raise Exception('Server selected to enable compression, which we don'
+-                            't support %02x' % p[0])
+-
+-        p = p[1:]
+-
+-        if p != b'':
+-            raise Exception('Not expecting any more data')
++        self.server_random, self.server_sessid = replies.server_hello(p)
+ 
+     def handle_cert_req(self, p: bytes):
+         (sign_and_hash_algo, ), p = unpack('>H', p[:2]), p[2:]
+@@ -274,8 +261,9 @@
+     def handle_finish(self, b: bytes):
+         hs_hash = self.handshake_hash.copy().digest()
+         verify_data = prf(self.master_secret, b'server finished' + hs_hash, 0xc)
+-        if verify_data != b:
+-            raise Exception('Final handshake check failed')
++        if not self.secure_rx or not hmac.compare_digest(verify_data, b):
++            raise MalformedReply('Final handshake check failed')
++        self.connected = True
+ 
+     def handle_app_data(self, b: bytes):
+         if not self.secure_rx:
+@@ -294,6 +282,8 @@
+             hdr, handshake = handshake[:4], handshake[4:]
+             t, l12, l3 = unpack('>BHB', hdr)
+             l = (l12 << 8) | l3
++            if l > len(handshake):
++                raise MalformedReply('Handshake message cut short')
+             p, handshake = handshake[:l], handshake[l:]
+ 
+             if t == 2:
+@@ -312,31 +302,15 @@
+     def parse_tls_response(self, rsp: bytes):
+         app_data = b''
+ 
+-        while len(rsp) > 0:
+-            while len(rsp) < 5:
+-                rsp += b'\0'
+-
+-            hdr, rsp = rsp[:5], rsp[5:]
+-            t, mj, mn, sz = unpack('>BBBH', hdr)
+-            pkt, rsp = rsp[:sz], rsp[sz:]
+-
+-            if mj != 3 or mn != 3:
+-                raise Exception('Unexpected TLS version %d %d' % (mj, mn))
+-
+-            if t == 0x16:
++        for t, pkt in replies.tls_records(rsp):
++            if t == 0x17 and self.connected:
++                app_data += self.handle_app_data(pkt)
++            elif t == 0x16 and not self.connected:
+                 self.handle_handshake(pkt)
+-
+-            elif t == 0x14:
+-                if pkt != unhexlify('01'):
+-                    raise Exception('Unexpected ChangeCipherSpec payload')
+-
++            elif t == 0x14 and not self.secure_rx and pkt == b'\x01':
+                 self.secure_rx = True
+-
+-            elif t == 0x17:
+-                app_data += self.handle_app_data(pkt)
+-
+             else:
+-                raise Exception('Dont know how to handle message type %02x' % t)
++                raise MalformedReply('TLS message %02x out of place' % t)
+ 
+         return app_data
+ 
+--- a/validitysensor/usb.py
++++ b/validitysensor/usb.py
+@@ -11,6 +11,7 @@
+ from usb.core import USBError
+ 
+ from .blobs import init_hardcoded, init_hardcoded_clean_slate
++from .replies import interrupt
+ from .util import assert_status
+ 
+ 
+@@ -134,7 +135,7 @@
+                 resp = self.dev.read(131, 1024, timeout=100)
+                 resp = bytes(resp)
+                 self.trace('<int< %s' % hexlify(resp).decode())
+-                return resp
++                return interrupt(resp)
+             except USBError as e:
+                 if e.errno == errno.ETIMEDOUT:
+                     if self.cancel:
+--- a/validitysensor/util.py
++++ b/validitysensor/util.py
+@@ -1,10 +1,11 @@
+ import re
+ from binascii import unhexlify
+-from struct import unpack
++
++from .replies import status
+ 
+ 
+ def assert_status(b: bytes):
+-    s, = unpack('<H', b[:2])
++    s = status(b)
+     if s != 0:
+         if s == 0x44f:
+             raise Exception('Signature validation failed: %04x' % s)

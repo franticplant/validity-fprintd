@@ -1,0 +1,39 @@
+Subject: [PATCH] paths: persistent state, packaged firmware
+
+Keep state below /var/lib/fprint, which survives a reboot and which the
+SELinux policy already labels fprintd_var_lib_t. Read the firmware from the
+read-only package directory instead of the writable state directory.
+---
+ validitysensor/init_data_dir.py | 2 +-
+ validitysensor/upload_fwext.py  | 3 +--
+ 2 files changed, 2 insertions(+), 3 deletions(-)
+
+diff --git a/validitysensor/init_data_dir.py b/validitysensor/init_data_dir.py
+index 2f38872..fe7a759 100644
+--- a/validitysensor/init_data_dir.py
++++ b/validitysensor/init_data_dir.py
+@@ -1,6 +1,6 @@
+ import os
+ 
+-PYTHON_VALIDITY_DATA_DIR = '/var/run/python-validity/'
++PYTHON_VALIDITY_DATA_DIR = '/var/lib/fprint/validity/'
+ 
+ def init_data_dir():
+     if not os.path.isdir(PYTHON_VALIDITY_DATA_DIR):
+diff --git a/validitysensor/upload_fwext.py b/validitysensor/upload_fwext.py
+index 540297f..ba0b09a 100644
+--- a/validitysensor/upload_fwext.py
++++ b/validitysensor/upload_fwext.py
+@@ -5,11 +5,10 @@ from time import ctime
+ 
+ from .firmware_tables import FIRMWARE_NAMES
+ from .flash import write_flash_all, write_fw_signature, get_fw_info
+-from .init_data_dir import PYTHON_VALIDITY_DATA_DIR
+ from .sensor import reboot, write_hw_reg32, read_hw_reg32, identify_sensor
+ from .usb import usb, SupportedDevices
+ 
+-firmware_home = PYTHON_VALIDITY_DATA_DIR
++firmware_home = '/usr/share/validity-fprintd'
+ 
+ 
+ def default_fwext_name():

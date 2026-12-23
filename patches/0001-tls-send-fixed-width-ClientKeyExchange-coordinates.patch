@@ -1,0 +1,22 @@
+Subject: [PATCH] tls: send fixed-width ClientKeyExchange coordinates
+
+to_bytes() drops leading zero bytes, so about one handshake in 128 sent a
+short EC point and the sensor rejected it. Encode both coordinates as
+exactly 32 bytes.
+---
+ validitysensor/tls.py | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/validitysensor/tls.py b/validitysensor/tls.py
+index ec634c3..43a57e9 100644
+--- a/validitysensor/tls.py
++++ b/validitysensor/tls.py
+@@ -247,7 +247,7 @@ class Tls:
+         return b
+ 
+     def make_client_kex(self):
+-        b = b'\x04' + to_bytes(self.session_public.x)[::-1] + to_bytes(self.session_public.y)[::-1]
++        b = b'\x04' + self.session_public.x.to_bytes(32, 'big') + self.session_public.y.to_bytes(32, 'big')
+         return self.with_neg_hdr(0x10, b)
+ 
+     def make_cert_verify(self):

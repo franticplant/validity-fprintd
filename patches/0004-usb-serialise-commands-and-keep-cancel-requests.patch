@@ -1,0 +1,58 @@
+Subject: [PATCH] usb: serialise commands and keep cancel requests
+
+Two fixes for a driver that answers D-Bus calls while a worker thread scans:
+
+- A command is a write followed by a read. Hold a lock across both, so a
+  request to list prints cannot take the reply meant for the scan.
+- wait_int() cleared the cancel flag on entry, so a cancel that arrived
+  between two waits was lost and the scan ran on. The caller now clears the
+  flag once, before it starts an operation. The cancel() method went away
+  because the attribute of the same name always hid it.
+---
+ validitysensor/usb.py | 12 +++++-------
+ 1 file changed, 5 insertions(+), 7 deletions(-)
+
+diff --git a/validitysensor/usb.py b/validitysensor/usb.py
+index 464b092..68d31c4 100644
+--- a/validitysensor/usb.py
++++ b/validitysensor/usb.py
+@@ -1,5 +1,6 @@
+ import errno
+ import logging
++import threading
+ import typing
+ from binascii import hexlify, unhexlify
+ from enum import Enum
+@@ -36,6 +37,7 @@ class Usb:
+         self.trace_enabled = False
+         self.dev: typing.Optional[ucore.Device] = None
+         self.cancel = False
++        self.lock = threading.RLock()
+ 
+     def open(self, vendor=None, product=None):
+         if vendor is not None and product is not None:
+@@ -101,8 +103,9 @@ class Usb:
+             if not out:
+                 return 0
+         self.trace('>cmd> %s' % hexlify(out).decode())
+-        self.dev.write(1, out)
+-        resp = self.dev.read(129, 100 * 1024)
++        with self.lock:
++            self.dev.write(1, out)
++            resp = self.dev.read(129, 100 * 1024)
+         resp = bytes(resp)
+         self.trace('<cmd< %s' % hexlify(resp).decode())
+         return resp
+@@ -118,12 +121,7 @@ class Usb:
+             self.trace('<130< Error: %s' % repr(e))
+             return None
+ 
+-    # FIXME There is a chance of a race condition here
+-    def cancel(self):
+-        self.cancel = True
+-
+     def wait_int(self):
+-        self.cancel = False
+ 
+         while True:
+             try:

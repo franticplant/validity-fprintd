@@ -1,0 +1,57 @@
+Subject: [PATCH] usb: load libusb by its soname
+
+pyusb looks for the library through ctypes.util.find_library(), which runs
+ldconfig and then a compiler. The service may run neither: fprintd_t has no
+access to ldconfig, and there is no reason to grant it.
+---
+ validitysensor/usb.py | 12 +++++++++---
+ 1 file changed, 9 insertions(+), 3 deletions(-)
+
+diff --git a/validitysensor/usb.py b/validitysensor/usb.py
+index 68d31c4..46dae8a 100644
+--- a/validitysensor/usb.py
++++ b/validitysensor/usb.py
+@@ -7,12 +7,18 @@ from enum import Enum
+ from struct import unpack
+ 
+ import usb.core as ucore
++from usb.backend import libusb1
+ from usb.core import USBError
+ 
+ from .blobs import init_hardcoded, init_hardcoded_clean_slate
+ from .util import assert_status
+ 
+ 
++backend = libusb1.get_backend(find_library=lambda _: 'libusb-1.0.so.0')
++if backend is None:
++    raise ImportError('libusb-1.0.so.0 could not be loaded')
++
++
+ class SupportedDevices(Enum):
+     """USB IDs for supported devices"""
+     DEV_90 = (0x138a, 0x0090)
+@@ -41,13 +47,13 @@ class Usb:
+ 
+     def open(self, vendor=None, product=None):
+         if vendor is not None and product is not None:
+-            dev = ucore.find(idVendor=vendor, idProduct=product)
++            dev = ucore.find(backend=backend, idVendor=vendor, idProduct=product)
+         else:
+ 
+             def match(d):
+                 return (d.idVendor, d.idProduct) in supported_devices
+ 
+-            dev = ucore.find(custom_match=match)
++            dev = ucore.find(backend=backend, custom_match=match)
+ 
+         self.open_dev(dev)
+ 
+@@ -55,7 +61,7 @@ class Usb:
+         def match(d):
+             return d.bus == busnum and d.address == address
+ 
+-        dev = ucore.find(custom_match=match)
++        dev = ucore.find(backend=backend, custom_match=match)
+ 
+         self.open_dev(dev)
+ 

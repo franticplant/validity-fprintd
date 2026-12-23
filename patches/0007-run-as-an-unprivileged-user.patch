@@ -1,0 +1,30 @@
+Subject: [PATCH] run as an unprivileged user
+
+Only root can read the serial number, so systemd passes it as a credential.
+The state directory belongs to the driver alone.
+---
+diff --git a/validitysensor/init_data_dir.py b/validitysensor/init_data_dir.py
+index fe7a759..8315b47 100644
+--- a/validitysensor/init_data_dir.py
++++ b/validitysensor/init_data_dir.py
+@@ -1,6 +1,6 @@
+ import os
+ 
+-PYTHON_VALIDITY_DATA_DIR = '/var/lib/fprint/validity/'
++PYTHON_VALIDITY_DATA_DIR = '/var/lib/validity-fprintd/'
+ 
+ def init_data_dir():
+     if not os.path.isdir(PYTHON_VALIDITY_DATA_DIR):
+diff --git a/validitysensor/tls.py b/validitysensor/tls.py
+index 3d7b0fa..47eb39a 100644
+--- a/validitysensor/tls.py
++++ b/validitysensor/tls.py
+@@ -93,7 +93,7 @@ class Tls:
+         self.reset()
+         with open('/sys/class/dmi/id/product_name', 'r') as node:
+             product_name = node.read().strip()
+-        with open('/sys/class/dmi/id/product_serial', 'r') as node:
++        with open(os.environ['CREDENTIALS_DIRECTORY'] + '/product_serial', 'r') as node:
+             product_serial = node.read().strip()
+ 
+         self.set_hwkey(product_name=product_name, serial_number=product_serial)

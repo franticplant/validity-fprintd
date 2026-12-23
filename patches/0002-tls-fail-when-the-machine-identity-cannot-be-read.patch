@@ -1,0 +1,33 @@
+Subject: [PATCH] tls: fail when the machine identity cannot be read
+
+The pairing key is derived from the DMI product name and serial. Upstream
+silently substitutes the constants 'VirtualBox' and '0' when they cannot be
+read, which would pair the sensor under a key anyone can compute. Let the
+error stop the driver instead.
+---
+ validitysensor/tls.py | 12 ++++--------
+ 1 file changed, 4 insertions(+), 8 deletions(-)
+
+diff --git a/validitysensor/tls.py b/validitysensor/tls.py
+index 43a57e9..fb78191 100644
+--- a/validitysensor/tls.py
++++ b/validitysensor/tls.py
+@@ -92,14 +92,10 @@ class Tls:
+         self.usb = usb
+         self.trace_enabled = False
+         self.reset()
+-        try:
+-            with open('/sys/class/dmi/id/product_name', 'r') as node:
+-                product_name = node.read().strip()
+-            with open('/sys/class/dmi/id/product_serial', 'r') as node:
+-                product_serial = node.read().strip()
+-        except:
+-            product_name = 'VirtualBox'
+-            product_serial = '0'
++        with open('/sys/class/dmi/id/product_name', 'r') as node:
++            product_name = node.read().strip()
++        with open('/sys/class/dmi/id/product_serial', 'r') as node:
++            product_serial = node.read().strip()
+ 
+         self.set_hwkey(product_name=product_name, serial_number=product_serial)
+ 
