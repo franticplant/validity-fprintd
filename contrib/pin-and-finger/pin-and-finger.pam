@@ -1,0 +1,12 @@
+#%PAM-1.0
+# Full password, or PIN and finger. One prompt takes either.
+# The password comes first and never waits for the reader or the PIN's limit.
+auth  required    pam_env.so
+auth  required    pam_faildelay.so delay=2000000
+auth  sufficient  pam_unix.so
+# Five wrong entries in 15 minutes switch the PIN off for ten.
+auth  requisite   pam_faillock.so preauth silent dir=/run/pin-faillock deny=5 unlock_time=600
+auth  [success=1 default=ignore]  pam_userdb.so db=/etc/security/pin.db crypt=crypt use_first_pass
+auth  [default=die]  pam_faillock.so authfail dir=/run/pin-faillock deny=5 unlock_time=600
+auth  sufficient  pam_fprintd.so max-tries=3 timeout=20
+auth  required    pam_deny.so

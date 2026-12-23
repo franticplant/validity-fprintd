@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Checks that vendor/python-validity is exactly the upstream commit it names,
+# so patches/ is the complete list of what this project changes in it.
+set -euo pipefail
+
+repo=$(cd "$(dirname "$0")/.." && pwd)
+cd "$repo/vendor/python-validity"
+repository=$(sed -n 's/^repository=//p' UPSTREAM)
+commit=$(sed -n 's/^commit=//p' UPSTREAM)
+read -ra paths < <(sed -n 's/^paths=//p' UPSTREAM)
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+git init -q "$work/git"
+git -C "$work/git" fetch -q --depth 1 "$repository" "$commit"
+mkdir "$work/upstream"
+git -C "$work/git" archive "$commit" "${paths[@]}" | tar -x -C "$work/upstream"
+diff -r --exclude=UPSTREAM --exclude=__pycache__ "$work/upstream" .
+echo "vendor/python-validity matches $repository at $commit"

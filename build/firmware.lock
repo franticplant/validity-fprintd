@@ -1,0 +1,7 @@
+# The sensor firmware, from Lenovo's own Windows driver package. The installer
+# hash is the one python-validity pins (validitysensor/firmware_tables.py).
+# Plain KEY=value lines, sourced by scripts/fetch-firmware.
+FIRMWARE_URL=https://download.lenovo.com/pccbbs/mobiles/nz3gf07w.exe
+FIRMWARE_INSTALLER_SHA512=a4a4e6058b1ea8ab721953d2cfd775a1e7bc589863d160e5ebbb90344858f147d695103677a8df0b2de0c95345df108bda97196245b067f45630038fb7c807cd
+FIRMWARE_NAME=6_07f_lenovo_mis_qm.xpfwext
+FIRMWARE_SHA256=ed2b1b5818c4072dd5c1a66e5d556888e81e3806ab0fc653164bea823ccfa2b1

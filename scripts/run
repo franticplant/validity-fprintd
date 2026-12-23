@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Runs a command in a throwaway build container, without a network.
+#
+#   scripts/run ruff check src tests
+#   scripts/run -v "$PWD/dist:/out:z" -- rpmbuild ...
+#
+# The repository is mounted read-only at /src. Podman options go before `--`.
+# Only building the image itself touches the network.
+set -euo pipefail
+
+repo=$(cd "$(dirname "$0")/.." && pwd)
+options=()
+for arg in "$@"; do
+	if [[ $arg == -- ]]; then
+		while [[ $1 != -- ]]; do options+=("$1"); shift; done
+		shift
+		break
+	fi
+done
+[[ $# -gt 0 ]] || { echo "usage: $0 [PODMAN_OPTION... --] COMMAND..." >&2; exit 2; }
+
+image=$("$repo/scripts/lib/image-tag" "$repo")
+if ! podman image exists "$image"; then
+	echo "building $image (build/Containerfile changed or first run)" >&2
+	podman build -q -t "$image" -f "$repo/build/Containerfile" "$repo/build" >&2
+fi
+exec podman run --rm --network=none -v "$repo:/src:ro,z" "${options[@]}" "$image" "$@"

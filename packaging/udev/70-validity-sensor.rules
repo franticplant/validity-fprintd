@@ -1,0 +1,3 @@
+# A stable name, owner and SELinux type for the sensor: the driver may open this
+# device and no other, and nothing else running as a user may open it.
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="138a", ATTR{idProduct}=="0097", SYMLINK+="validity-sensor", OWNER="validity-driver", GROUP="root", MODE="0600", SECLABEL{selinux}="system_u:object_r:validity_sensor_t:s0"

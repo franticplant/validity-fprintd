@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Downloads Lenovo's driver package, checks it against build/firmware.lock and
+# extracts the sensor firmware to firmware/ (ignored by git).
+#
+# Lenovo's licence does not let us redistribute the file, so it is never
+# committed, uploaded or put in the main RPM. The installer is only unpacked,
+# never run, and unpacking happens in a container without a network.
+set -euo pipefail
+
+repo=$(cd "$(dirname "$0")/.." && pwd)
+# shellcheck source=build/firmware.lock
+. "$repo/build/firmware.lock"
+target=$repo/firmware/$FIRMWARE_NAME
+
+verify() { echo "$FIRMWARE_SHA256  $1" | sha256sum --quiet -c -; }
+
+if [[ -f $target ]]; then
+	verify "$target"
+	echo "firmware/$FIRMWARE_NAME is present and matches"
+	exit 0
+fi
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+curl -fsS --proto '=https' --max-time 300 -A 'Mozilla/5.0 (X11; Linux)' \
+	-e "$FIRMWARE_URL" -o "$work/installer.exe" "$FIRMWARE_URL"
+echo "$FIRMWARE_INSTALLER_SHA512  $work/installer.exe" | sha512sum --quiet -c -
+
+mkdir "$work/out"
+"$repo/scripts/run" -v "$work:/work:z" -- \
+	innoextract -s --output-dir /work/out --include "$FIRMWARE_NAME" /work/installer.exe
+found=$(find "$work/out" -type f -name "$FIRMWARE_NAME")
+verify "$found"
+mkdir -p "$repo/firmware"
+install -m644 "$found" "$target"
+echo "wrote firmware/$FIRMWARE_NAME"

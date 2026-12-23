@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# Stops a finger alone from giving root. sudo then takes the full password, or a
+# PIN and a finger. Desktop admin prompts (polkit) take the full password.
+#
+#   sudo ./setup install USER [--desktop-admin-prompts=password-only]
+#   sudo ./setup install USER --desktop-admin-prompts=fingerprint-alone
+#   sudo ./setup remove       restores the original files
+#
+# fingerprint-alone leaves those prompts as they are. More convenient, but any
+# program running as you can open one and wait for you to touch the sensor.
+#
+# Keep a root shell open until you have tried `sudo -k; sudo true` elsewhere.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+pam=/etc/pam.d
+db=/etc/security/pin.db
+backup=/etc/security/pin-and-finger.backup
+# The method Fedora uses for login passwords, from the same library.
+yescrypt() {
+	# shellcheck disable=SC2016
+	/usr/bin/python3 -I -c '
+import ctypes, sys
+lib = ctypes.CDLL("libcrypt.so.2")
+lib.crypt.restype = lib.crypt_gensalt.restype = ctypes.c_char_p
+salt = lib.crypt_gensalt(b"$y$", ctypes.c_ulong(0), None, 0)
+print(lib.crypt(sys.stdin.readline().rstrip("\n").encode(), salt).decode())'
+}
+[[ $EUID == 0 ]] || { echo "run with sudo" >&2; exit 1; }
+
+case ${1:-} in
+install)
+	user=${2:?"usage: $0 install USER"}
+	id "$user" >/dev/null
+	services=(sudo:pin-and-finger)
+	case ${3:---desktop-admin-prompts=password-only} in
+	--desktop-admin-prompts=password-only) services+=(polkit-1:password-only) ;;
+	--desktop-admin-prompts=fingerprint-alone)
+		if [[ -e $backup/polkit-1 || -e $backup/polkit-1.absent ]]; then
+			echo "desktop prompts are already password-only; run '$0 remove' first" >&2
+			exit 1
+		fi
+		echo "Warning: a finger alone can still approve desktop admin prompts, which can give root."
+		echo "Never touch the sensor for a prompt you did not expect."
+		;;
+	*) echo "unknown option $3" >&2; exit 2 ;;
+	esac
+	for service in "${services[@]%:*}"; do
+		# Only touch files that look the way Fedora ships them.
+		file=$pam/$service
+		[[ -e $file ]] || file=/usr/lib/pam.d/$service
+		if [[ $(grep -cE '^auth\s' "$file") != 1 ]] ||
+			! grep -qE '^auth\s+include\s+(system-auth|pin-and-finger|password-only)\s*$' "$file"; then
+			echo "$file is not Fedora's; nothing changed" >&2
+			exit 1
+		fi
+	done
+	read -rsp "New PIN for $user (4 or more digits): " pin; echo
+	read -rsp "Again: " again; echo
+	[[ $pin == "$again" ]] || { echo "the PINs differ; nothing changed" >&2; exit 1; }
+	[[ $pin =~ ^[0-9]{4,}$ ]] || { echo "use 4 or more digits; nothing changed" >&2; exit 1; }
+	hash=$(yescrypt <<<"$pin")
+	[[ $hash == \$y\$* ]] || { echo "could not hash the PIN; nothing changed" >&2; exit 1; }
+	umask 077
+	rm -f "$db.new"
+	printf 'define key string\ndefine content string\nstore "%s" "%s"\n' "$user" "$hash" | gdbmtool --newdb --quiet "$db.new" >/dev/null
+	mv "$db.new" "$db"
+	install -m644 "$here/pin-and-finger.pam" $pam/pin-and-finger
+	install -m644 "$here/password-only.pam" $pam/password-only
+	mkdir -p "$backup"
+	for service in "${services[@]}"; do
+		file=$pam/${service%:*}
+		if [[ ! -e $backup/${service%:*} && ! -e $backup/${service%:*}.absent ]]; then
+			if [[ -e $file ]]; then cp -p "$file" "$backup/"; else touch "$backup/${service%:*}.absent"; fi
+		fi
+		[[ -e $file ]] || cp "/usr/lib/pam.d/${service%:*}" "$file"
+		sed -E "s/^(auth\s+include\s+)\S+\s*$/\1${service#*:}/" "$file" >"$file.new"
+		chmod 644 "$file.new"
+		mv "$file.new" "$file"
+	done
+	restorecon -F $pam/{sudo,polkit-1,pin-and-finger,password-only} "$db" 2>/dev/null || true
+	echo "Done. In another terminal: sudo -k; sudo true"
+	;;
+remove)
+	for service in sudo polkit-1; do
+		if [[ -e $backup/$service ]]; then cp -p "$backup/$service" $pam/$service
+		elif [[ -e $backup/$service.absent ]]; then rm -f $pam/$service; fi
+	done
+	restorecon -F $pam/sudo $pam/polkit-1 2>/dev/null || true
+	rm -rf "$backup" "$db" $pam/pin-and-finger $pam/password-only
+	echo "Restored."
+	;;
+*) sed -n '2,14s/^# \{0,1\}//p' "$0"; exit 2 ;;
+esac

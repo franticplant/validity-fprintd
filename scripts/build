@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Builds the RPMs into dist/.
+#
+#   scripts/build                  validity-fprintd
+#   scripts/build --with-firmware  also validity-fprintd-firmware, for this
+#                                  machine only; needs scripts/fetch-firmware
+#   scripts/build --reproducible   builds twice and compares the results
+#
+# File times come from the last commit, so the same commit and build image
+# give the same package.
+set -euo pipefail
+
+repo=$(cd "$(dirname "$0")/.." && pwd)
+bcond=()
+reproducible=
+for arg in "$@"; do
+	case $arg in
+	--with-firmware) "$repo/scripts/fetch-firmware"; bcond=(--with firmware) ;;
+	--reproducible) reproducible=1 ;;
+	*) echo "usage: $0 [--with-firmware] [--reproducible]" >&2; exit 2 ;;
+	esac
+done
+epoch=$(git -C "$repo" log -1 --format=%ct 2>/dev/null || echo 0)
+
+build() {
+	mkdir -p "$1"
+	"$repo/scripts/run" -v "$1:/out:z" -e SOURCE_DATE_EPOCH="$epoch" -- \
+		rpmbuild -bb --quiet "${bcond[@]}" \
+		--define '_sourcedir /src' --define '_rpmdir /out' \
+		--define '_build_name_fmt %%{NAME}-%%{VERSION}-%%{RELEASE}.%%{ARCH}.rpm' \
+		--define '_buildhost reproducible' \
+		--define 'source_date_epoch_from_changelog 0' \
+		--define 'use_source_date_epoch_as_buildtime 1' \
+		--define 'build_mtime_policy clamp_to_source_date_epoch' \
+		/src/packaging/validity-fprintd.spec
+}
+
+rm -rf "$repo/dist"
+build "$repo/dist"
+if [[ -n $reproducible ]]; then
+	second=$(mktemp -d)
+	trap 'rm -rf "$second"' EXIT
+	build "$second"
+	for rpm in "$repo"/dist/*.rpm; do cmp "$rpm" "$second/${rpm##*/}"; done
+	echo "reproducible: two builds are identical"
+fi
+(cd "$repo/dist" && sha256sum -- *.rpm | tee SHA256SUMS)

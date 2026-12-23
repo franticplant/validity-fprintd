@@ -1,0 +1,15 @@
+line-length = 100
+extend-exclude = ["vendor"]
+[lint]
+select = ["E", "F", "W", "B", "I", "S"]
+# E402: the driver sets sys.path before importing the packaged library.
+# S108: test helpers use fixed /tmp paths inside a throwaway container.
+# S102: the simulator runs the real driver script with exec.
+ignore = ["E402"]
+[lint.per-file-ignores]
+"tests/helpers/*" = ["S102", "S108", "S101", "S606"]
+[format]
+quote-style = "single"
+
+[lint.isort]
+known-first-party = ["validitysensor"]

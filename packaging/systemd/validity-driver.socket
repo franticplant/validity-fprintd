@@ -1,0 +1,14 @@
+[Unit]
+Description=Private socket between validity-fprintd and the sensor driver
+
+[Socket]
+# Only the front end may connect. The directory belongs to root, so nobody else
+# can put a different socket in its place.
+ListenSequentialPacket=/run/validity-fprintd/driver.sock
+DirectoryMode=0755
+SocketUser=validity-fprintd
+SocketMode=0600
+RemoveOnStop=true
+
+[Install]
+WantedBy=sockets.target

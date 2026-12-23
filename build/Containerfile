@@ -1,0 +1,20 @@
+# The one environment for building, linting and testing (scripts/run). A laptop
+# and CI use the same image definition.
+#
+# The base image is pinned by digest. Packages come from Fedora's signed
+# repositories and are not pinned to versions, because Fedora's mirrors drop
+# old ones: the tests are meant to run against what a Fedora 45 host has today.
+# The image tag hashes this file (scripts/lib/image-tag), so editing it builds
+# a new image; `podman rmi` the old one to pick up package updates.
+FROM registry.fedoraproject.org/fedora@sha256:c43c5abe084915c80171952dfd28c7e1d24a3e5346c33b41e0585edb62c24256
+
+RUN dnf -y -q install --setopt=install_weak_deps=False \
+      rpm-build python3-devel systemd-rpm-macros patch \
+      ruff ShellCheck \
+      innoextract \
+      python3-pyusb python3-cryptography python3-dbus python3-gobject-base libusb1 \
+      fprintd fprintd-pam polkit dbus-daemon dbus-tools \
+      systemd systemd-udev util-linux shadow-utils diffutils \
+      selinux-policy-targeted policycoreutils libselinux-utils \
+ && dnf clean all
+WORKDIR /src

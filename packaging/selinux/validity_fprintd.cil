@@ -1,0 +1,136 @@
+; Two domains, one per daemon. Neither may execute another program, and only
+; the front end may use D-Bus. docs/design/0001-architecture.md has the reasons.
+
+; ---- types ----
+(type validity_fprintd_t)
+(type validity_fprintd_exec_t)
+(type validity_driver_t)
+(type validity_driver_exec_t)
+(type validity_state_t)
+(type validity_runtime_t)
+(type validity_sensor_t)
+(roletype system_r validity_fprintd_t)
+(roletype system_r validity_driver_t)
+(roletype object_r validity_fprintd_exec_t)
+(roletype object_r validity_driver_exec_t)
+(roletype object_r validity_state_t)
+(roletype object_r validity_runtime_t)
+(roletype object_r validity_sensor_t)
+
+(typeattribute validity_domain)
+(typeattributeset validity_domain (validity_fprintd_t validity_driver_t))
+(typeattribute validity_exec)
+(typeattributeset validity_exec (validity_fprintd_exec_t validity_driver_exec_t))
+; Deliberately not in Fedora's `domain` and `daemon` attributes: those carry a few
+; hundred rules for services in general. Everything needed is written out below.
+(typeattributeset file_type (validity_exec validity_state_t validity_runtime_t))
+(typeattributeset non_security_file_type (validity_exec validity_state_t validity_runtime_t))
+(typeattributeset non_auth_file_type (validity_exec validity_state_t validity_runtime_t))
+(typeattributeset exec_type (validity_exec))
+(typeattributeset entry_type (validity_exec))
+(typeattributeset device_node (validity_sensor_t))
+
+(filecon "/usr/libexec/validity-fprintd" file (system_u object_r validity_fprintd_exec_t ((s0) (s0))))
+(filecon "/usr/libexec/validity-driver" file (system_u object_r validity_driver_exec_t ((s0) (s0))))
+(filecon "/var/lib/validity-fprintd(/.*)?" any (system_u object_r validity_state_t ((s0) (s0))))
+(filecon "/run/validity-fprintd(/.*)?" any (system_u object_r validity_runtime_t ((s0) (s0))))
+
+; ---- systemd starts both and owns the socket between them ----
+(typetransition init_t validity_fprintd_exec_t process validity_fprintd_t)
+(typetransition init_t validity_driver_exec_t process validity_driver_t)
+(allow init_t validity_domain (process (transition siginh rlimitinh noatsecure)))
+(allow init_t validity_domain (process2 (nnp_transition nosuid_transition)))
+(allow init_t validity_exec (file (getattr open read execute map ioctl)))
+(allow init_t validity_state_t (dir (create getattr setattr open read write search add_name remove_name mounton relabelto relabelfrom)))
+(allow init_t validity_state_t (file (getattr setattr)))
+(allow init_t validity_runtime_t (dir (create getattr setattr open read write search add_name remove_name)))
+(allow init_t validity_runtime_t (sock_file (create getattr setattr unlink write)))
+(allow init_t validity_driver_t (unix_stream_socket (create bind listen getattr setattr getopt setopt read write)))
+
+; What the system does with any service: signals, limits, reading its /proc entry.
+(allow init_t validity_domain (process (getattr getsched setsched getpgid setrlimit sigkill signal signull sigstop)))
+(typeattribute validity_observer)
+(typeattributeset validity_observer (or (init_t syslogd_t) (unconfined_domain_type)))
+(allow validity_observer validity_domain (dir (getattr open read search ioctl lock)))
+(allow validity_observer validity_domain (file (getattr open read ioctl lock)))
+(allow validity_observer validity_domain (lnk_file (getattr read)))
+(allow unconfined_domain_type validity_domain (process (getattr getsched getpgid sigkill signal signull sigstop)))
+
+; ---- what a Python program needs to run ----
+(allow validity_domain init_t (fd (use)))
+(allow validity_domain init_t (process (sigchld)))
+(allow validity_domain self (dir (getattr open read search)))
+(allow validity_domain self (file (getattr open read)))
+(allow validity_domain self (lnk_file (getattr read)))
+(allow validity_domain self (fifo_file (getattr read write)))
+(allow validity_domain proc_t (dir (getattr search)))
+(allow validity_domain proc_t (lnk_file (getattr read)))
+(allow validity_domain tmp_t (dir (getattr search)))
+(typeattribute validity_readable)
+(typeattributeset validity_readable (bin_t lib_t ld_so_t ld_so_cache_t usr_t etc_t locale_t root_t var_t var_run_t var_lib_t))
+(allow validity_domain validity_readable (dir (getattr open read search)))
+(allow validity_domain validity_readable (lnk_file (getattr read)))
+(allow validity_domain validity_readable (file (getattr open read map ioctl)))
+(allow validity_domain lib_t (file (execute)))
+(allow validity_domain ld_so_t (file (execute)))
+(allow validity_domain null_device_t (chr_file (getattr open read write ioctl)))
+(allow validity_domain urandom_device_t (chr_file (getattr open read)))
+(allow validity_domain device_t (dir (getattr search)))
+(allow validity_domain validity_exec (file (getattr open read ioctl)))
+(allow validity_fprintd_t validity_fprintd_exec_t (file (entrypoint execute map)))
+(allow validity_driver_t validity_driver_exec_t (file (entrypoint execute map)))
+(allow validity_domain bin_t (file (getattr open read execute map ioctl)))
+(allow validity_domain init_t (unix_stream_socket (getattr read write ioctl getopt)))
+(allow validity_domain self (process (fork getsched signal)))
+
+; ---- front end ----
+(allow validity_fprintd_t validity_runtime_t (dir (getattr search)))
+(allow validity_fprintd_t validity_runtime_t (sock_file (getattr write)))
+(allow validity_fprintd_t validity_driver_t (unix_stream_socket (connectto)))
+(allow validity_fprintd_t self (unix_stream_socket (create connect getattr getopt setopt read write shutdown ioctl)))
+(allow validity_fprintd_t passwd_file_t (file (getattr open read)))
+(allow validity_fprintd_t system_dbusd_var_run_t (dir (getattr search)))
+(allow validity_fprintd_t system_dbusd_var_run_t (sock_file (getattr write)))
+(allow validity_fprintd_t system_dbusd_t (unix_stream_socket (connectto)))
+(allow validity_fprintd_t system_dbusd_t (dbus (acquire_svc send_msg)))
+(allow system_dbusd_t validity_fprintd_t (dbus (send_msg)))
+
+; Who may ask for a scan: programs that log people in, and the people. SELinux
+; checks D-Bus in both directions, so that the answers need a rule too.
+(typeattribute validity_client)
+(typeattributeset validity_client (or (login_pgm) (or (sudodomain) (or (dbusd_unconfined)
+    (policykit_t policykit_auth_t passwd_t chfn_t newrole_t user_t staff_t)))))
+(allow validity_client validity_fprintd_t (dbus (send_msg)))
+(allow validity_fprintd_t validity_client (dbus (send_msg)))
+
+; ---- driver ----
+; The serial number, as a systemd credential.
+(allow validity_driver_t init_var_run_t (dir (getattr search)))
+(allow validity_driver_t init_var_run_t (file (getattr open read)))
+(allow validity_driver_t self (unix_stream_socket (accept getattr getopt setopt read write shutdown)))
+(allow validity_driver_t validity_sensor_t (chr_file (getattr open read write ioctl)))
+(allow validity_driver_t device_t (dir (getattr open read search)))
+(allow validity_driver_t device_t (lnk_file (getattr read)))
+(allow validity_driver_t sysfs_t (dir (getattr open read search)))
+(allow validity_driver_t sysfs_t (file (getattr open read)))
+(allow validity_driver_t sysfs_t (lnk_file (getattr read)))
+(allow validity_driver_t sysfs_t (filesystem (getattr)))
+(allow validity_driver_t udev_var_run_t (dir (getattr search)))
+(allow validity_driver_t udev_var_run_t (file (getattr open read)))
+(allow validity_driver_t udev_var_run_t (lnk_file (getattr read)))
+(allow validity_driver_t self (netlink_kobject_uevent_socket (create bind getattr getopt setopt read)))
+(allow validity_driver_t validity_state_t (dir (getattr open read write search add_name remove_name)))
+(allow validity_driver_t validity_state_t (file (create getattr open read write rename unlink)))
+
+; ioctl on the sensor: the requests listed in src/validity_lockdown.py.
+(allowx validity_driver_t validity_sensor_t (ioctl chr_file
+    (0x5505 0x550a 0x550b 0x550d 0x550f 0x5510 0x5514 0x5515 0x551a)))
+
+; Tried by libraries at start and not needed: keep the log quiet.
+(dontaudit validity_domain cgroup_t (dir (search)))
+(dontaudit validity_domain cgroup_t (file (getattr)))
+(dontaudit validity_domain cert_t (dir (getattr open read search)))
+(dontaudit validity_domain cert_t (file (getattr open read)))
+(dontaudit validity_driver_t passwd_file_t (file (getattr open read)))
+(dontaudit validity_domain self (file (ioctl)))
+(dontaudit validity_driver_t systemd_userdbd_runtime_t (dir (getattr open read search)))

@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <!-- Same defaults as Fedora's net.reactivated.fprint.device.verify and .enroll.
+       The owner annotation lets the front end ask about them without being root. -->
+  <action id="io.github.franticplant.validity-fprintd.verify">
+    <description>Verify a fingerprint</description>
+    <message>Privileges are required to verify fingerprints.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.owner">unix-user:validity-fprintd</annotate>
+  </action>
+  <action id="io.github.franticplant.validity-fprintd.enroll">
+    <description>Enroll or delete fingerprints</description>
+    <message>Privileges are required to enroll or delete fingerprints.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_self_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.owner">unix-user:validity-fprintd</annotate>
+  </action>
+</policyconfig>

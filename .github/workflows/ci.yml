@@ -1,0 +1,53 @@
+# Every push and pull request: static checks, the vendored library against
+# upstream, a reproducible build and all test suites, in the same container a
+# laptop uses (build/Containerfile).
+#
+# Lenovo's firmware is never downloaded here. The driver only reads it when a
+# sensor asks for it, and it must not end up in an artifact.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch or pull request cancels the older run.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build image
+        run: scripts/run true
+      - name: Lint
+        run: scripts/lint
+      - name: Vendored library is unmodified upstream
+        run: scripts/check-vendor
+      - name: Build twice and compare
+        run: scripts/build --reproducible
+
+      # The runner has no microVM runtime. It is itself a throwaway machine, so
+      # the sandbox suite runs in a rootful privileged container instead.
+      - name: Share the build image with root's Podman
+        run: podman save "$(scripts/lib/image-tag .)" | sudo podman load
+      - name: Test
+        env:
+          SANDBOX: privileged
+        run: scripts/test
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rpm-${{ github.sha }}
+          path: dist/
+          retention-days: 14

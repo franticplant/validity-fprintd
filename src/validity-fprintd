@@ -1,0 +1,559 @@
+#!/usr/bin/python3 -sP
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""net.reactivated.Fprint front end for the python-validity driver.
+
+Decides who may use the sensor, and passes allowed requests to validity-driver
+over a private socket. Started by D-Bus when needed; exits when idle.
+
+Derived from open-fprintd (GPLv2), commit b7073730. Changes: no way to register
+a reader, polkit checks match Fedora's fprintd, no RunCmd, no Suspend/Resume
+methods, no debug logging.
+"""
+
+import logging
+import pwd
+import socket
+import struct
+import sys
+
+import dbus
+import dbus.mainloop.glib
+import dbus.service
+from gi.repository import GLib
+
+sys.path.insert(0, '/usr/lib/validity-fprintd')
+
+import validity_link
+import validity_lockdown
+
+MANAGER_IFACE = 'net.reactivated.Fprint.Manager'
+DEVICE_IFACE = 'net.reactivated.Fprint.Device'
+
+# polkit answers a service that is not root only about actions it owns, so these
+# are our own copies of Fedora's net.reactivated.fprint.device.* actions.
+VERIFY = 'io.github.franticplant.validity-fprintd.verify'
+ENROLL = 'io.github.franticplant.validity-fprintd.enroll'
+
+READY_TIMEOUT = 4  # seconds a client waits for the driver to start
+CALL_TIMEOUT = 20  # seconds for one answer from the driver
+IDLE_EXIT = 300  # seconds without a client before both daemons exit
+
+
+def error(name, message):
+    return dbus.DBusException(message, name='net.reactivated.Fprint.Error.' + name)
+
+
+def denied():
+    return error('PermissionDenied', 'Permission denied')
+
+
+def known_finger(call, name):
+    if name not in validity_link.FINGERS[call]:
+        raise error('InvalidFingername', 'Unknown finger name')
+    return str(name)
+
+
+class Link:
+    """The connection to the driver, opened when a client first needs it."""
+
+    def __init__(self, on_event, on_lost):
+        self.on_event = on_event
+        self.on_lost = on_lost
+        self.sock = None
+        self.watch = None
+        self.ready = False
+        self.overdue = False
+        self.waiting = []
+        self.last_id = 0
+
+    def when_ready(self, action, errback):
+        """Run `action` once the driver is ready, or errback if it does not get there."""
+        if self.sock is None:
+            self.connect()
+        if self.ready:
+            action()
+        elif self.sock is None or self.overdue:
+            errback(error('NoSuchDevice', 'No devices available'))
+        else:
+            self.waiting.append((action, errback))
+
+    def connect(self):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        # Not settimeout(): that needs ioctl, which this process gives up.
+        timeout = struct.pack('ll', CALL_TIMEOUT, 0)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVTIMEO, timeout)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, timeout)
+        try:
+            sock.connect(validity_link.SOCKET)
+        except OSError as e:
+            logging.warning('driver socket: %s', e)
+            sock.close()
+            return
+        self.sock = sock
+        self.overdue = False
+        self.watch = GLib.io_add_watch(
+            sock.fileno(), GLib.PRIORITY_DEFAULT, GLib.IO_IN | GLib.IO_HUP, self.readable
+        )
+        GLib.timeout_add_seconds(READY_TIMEOUT, self.not_ready, sock)
+
+    def not_ready(self, sock):
+        if self.sock is sock and not self.ready:
+            self.overdue = True
+            self.settle(False)
+        return False
+
+    def settle(self, ready):
+        waiting, self.waiting = self.waiting, []
+        for action, errback in waiting:
+            if ready:
+                action()
+            else:
+                errback(error('NoSuchDevice', 'No devices available'))
+
+    def close(self, reason):
+        if self.sock is None:
+            return
+        logging.info('driver link closed: %s', reason)
+        GLib.source_remove(self.watch)
+        self.sock.close()
+        self.sock = self.watch = None
+        self.ready = False
+        self.settle(False)
+        self.on_lost()
+
+    def receive(self, flags=0):
+        data = self.sock.recv(validity_link.MAX_PACKET + 1, flags)
+        if not data:
+            raise ConnectionError('driver exited')
+        return validity_link.parse_answer(data)
+
+    def readable(self, *_):
+        try:
+            message = self.receive(socket.MSG_DONTWAIT)
+            if 'event' not in message:
+                raise validity_link.ProtocolError('unexpected reply')
+        except BlockingIOError:
+            return True
+        except (OSError, validity_link.ProtocolError) as e:
+            self.close(e)
+            return True  # close() removed this watch already
+        if message['event'] == 'ready':
+            self.ready = True
+            self.settle(True)
+        else:
+            self.on_event(message)
+        return True
+
+    def next_id(self):
+        self.last_id += 1
+        return self.last_id
+
+    def call(self, name, request_id=None, **args):
+        if not self.ready:
+            raise error('NoSuchDevice', 'Fingerprint driver is not running')
+        request_id = request_id or self.next_id()
+        try:
+            self.sock.send(validity_link.encode({'id': request_id, 'call': name, **args}))
+            while 'event' in (message := self.receive()):
+                # The client gets the answer to its call first, then the event.
+                GLib.idle_add(self.deliver, message)
+            if message['id'] != request_id:
+                raise validity_link.ProtocolError('reply to another request')
+        except (OSError, validity_link.ProtocolError) as e:
+            self.close(e)
+            raise error('Internal', 'Fingerprint driver failed') from e
+        if 'error' in message:
+            name, text = message['error']
+            if name not in ('AlreadyInUse', 'NoEnrolledPrints', 'InvalidFingername'):
+                name = 'Internal'
+            raise error(name, text)
+        return message['result']
+
+    def deliver(self, message):
+        if message['event'] != 'ready':
+            self.on_event(message)
+        return False
+
+
+class Device(dbus.service.Object):
+    def __init__(self, bus_name):
+        super().__init__(bus_name, '/net/reactivated/Fprint/Device/0')
+        self.bus = bus_name.get_bus()
+        self.link = Link(self.on_event, self.on_lost)
+        self.claim_user = None
+        self.claim_sender = None
+        self.claim_watch = None
+        self.op = None  # request id of the running scan
+        self.kind = None  # 'verify' or 'enroll'
+
+    # ---- driver side ----
+
+    # Results only count for the scan the claiming client started.
+    def on_event(self, message):
+        if self.op is None or message['op'] != self.op or message['event'] != self.kind:
+            return
+        if message['done']:
+            self.op = None
+        self.report(message['status'], message['done'])
+
+    def on_lost(self):
+        was_busy, self.op = self.op is not None, None
+        if was_busy:
+            # Tell the client now instead of leaving a login prompt to time out.
+            self.report(self.kind + '-disconnected', True)
+
+    def report(self, status, done):
+        (self.VerifyStatus if self.kind == 'verify' else self.EnrollStatus)(status, done)
+
+    # ---- access control ----
+
+    def resolve_user(self, username, sender):
+        uid = self.bus.get_unix_user(sender)
+        own = pwd.getpwuid(uid).pw_name
+        if not username:
+            return own
+        if username != own and uid != 0:
+            raise denied()
+        return str(username)
+
+    def require_claim(self, sender):
+        if self.claim_sender is None or self.claim_sender != sender:
+            raise error('ClaimDevice', 'Client must claim device first')
+
+    def authorized(self, sender, actions, action_cb, callback, errback):
+        """Run action_cb once polkit allows any of `actions` for `sender`."""
+
+        def finish():
+            self.link.when_ready(act, errback)
+
+        def act():
+            try:
+                result = action_cb()
+            except Exception as e:
+                errback(e if isinstance(e, dbus.DBusException) else error('Internal', str(e)))
+                return
+            callback() if result is None else callback(result)
+
+        def try_next(remaining):
+            if not remaining:
+                errback(denied())
+                return
+
+            def reply(res):
+                finish() if bool(res[0]) else try_next(remaining[1:])
+
+            def failed(e):
+                logging.warning('polkit check failed: %s', e)
+                errback(denied())
+
+            try:
+                obj = self.bus.get_object(
+                    'org.freedesktop.PolicyKit1',
+                    '/org/freedesktop/PolicyKit1/Authority',
+                    introspect=False,
+                )
+                subject = dbus.Struct(
+                    (
+                        'system-bus-name',
+                        dbus.Dictionary(
+                            {'name': dbus.String(sender, variant_level=1)}, signature='sv'
+                        ),
+                    ),
+                    signature='sa{sv}',
+                )
+                obj.CheckAuthorization(
+                    subject,
+                    remaining[0],
+                    dbus.Dictionary({}, signature='ss'),
+                    dbus.UInt32(1),
+                    '',
+                    dbus_interface='org.freedesktop.PolicyKit1.Authority',
+                    signature='(sa{sv})sa{ss}us',
+                    timeout=120,
+                    reply_handler=reply,
+                    error_handler=failed,
+                )
+            except Exception as e:
+                failed(e)
+
+        try:
+            root = self.bus.get_unix_user(sender) == 0
+        except Exception:
+            errback(denied())
+            return
+        finish() if root else try_next(list(actions))
+
+    # ---- claim / release ----
+
+    @dbus.service.method(
+        DEVICE_IFACE,
+        in_signature='s',
+        out_signature='',
+        sender_keyword='sender',
+        async_callbacks=('callback', 'errback'),
+    )
+    def Claim(self, username, sender, callback, errback):
+        def act():
+            user = self.resolve_user(username, sender)
+            if self.claim_sender is not None:
+                raise error('AlreadyInUse', 'Device is already in use')
+            self.claim_user = user
+            self.claim_sender = sender
+
+            def owner_changed(name):
+                if name == '' and self.claim_sender == sender:
+                    self.release()
+
+            self.claim_watch = self.bus.watch_name_owner(sender, owner_changed)
+
+        self.authorized(sender, [VERIFY, ENROLL], act, callback, errback)
+
+    @dbus.service.method(DEVICE_IFACE, in_signature='', out_signature='', sender_keyword='sender')
+    def Release(self, sender):
+        self.require_claim(sender)
+        self.release()
+
+    def release(self):
+        self.claim_user = None
+        self.claim_sender = None
+        if self.claim_watch is not None:
+            self.claim_watch.cancel()
+            self.claim_watch = None
+        self.stop()
+
+    def stop(self):
+        was_busy, self.op = self.op is not None, None
+        if was_busy:
+            try:
+                self.link.call('cancel')
+            except dbus.DBusException as e:
+                logging.warning('cancel failed: %s', e)
+
+    def uid(self, user):
+        try:
+            return pwd.getpwnam(user).pw_uid
+        except KeyError:
+            raise error('Internal', 'No such user') from None
+
+    # ---- stored prints ----
+
+    @dbus.service.method(
+        DEVICE_IFACE,
+        in_signature='s',
+        out_signature='as',
+        sender_keyword='sender',
+        async_callbacks=('callback', 'errback'),
+    )
+    def ListEnrolledFingers(self, username, sender, callback, errback):
+        def act():
+            user = self.resolve_user(username, sender)
+            fingers = self.link.call('list', uid=self.uid(user))
+            if not fingers:
+                raise error('NoEnrolledPrints', 'No enrolled prints for ' + user)
+            return dbus.Array(fingers, signature='s')
+
+        self.authorized(sender, [VERIFY], act, callback, errback)
+
+    @dbus.service.method(
+        DEVICE_IFACE,
+        in_signature='s',
+        out_signature='',
+        sender_keyword='sender',
+        async_callbacks=('callback', 'errback'),
+    )
+    def DeleteEnrolledFingers(self, username, sender, callback, errback):
+        def act():
+            user = self.resolve_user(username, sender)
+            if self.op is not None:
+                raise error('AlreadyInUse', 'Device is busy')
+            self.link.call('delete-all', uid=self.uid(user))
+
+        self.authorized(sender, [ENROLL], act, callback, errback)
+
+    @dbus.service.method(
+        DEVICE_IFACE,
+        in_signature='',
+        out_signature='',
+        sender_keyword='sender',
+        async_callbacks=('callback', 'errback'),
+    )
+    def DeleteEnrolledFingers2(self, sender, callback, errback):
+        def act():
+            self.require_claim(sender)
+            if self.op is not None:
+                raise error('AlreadyInUse', 'Device is busy')
+            self.link.call('delete-all', uid=self.uid(self.claim_user))
+
+        self.authorized(sender, [ENROLL], act, callback, errback)
+
+    @dbus.service.method(
+        DEVICE_IFACE,
+        in_signature='s',
+        out_signature='',
+        sender_keyword='sender',
+        async_callbacks=('callback', 'errback'),
+    )
+    def DeleteEnrolledFinger(self, finger_name, sender, callback, errback):
+        def act():
+            self.require_claim(sender)
+            if self.op is not None:
+                raise error('AlreadyInUse', 'Device is busy')
+            finger = known_finger('delete', finger_name)
+            self.link.call('delete', uid=self.uid(self.claim_user), finger=finger)
+
+        self.authorized(sender, [ENROLL], act, callback, errback)
+
+    # ---- verify / enroll ----
+
+    def start(self, sender, kind, finger_name):
+        self.require_claim(sender)
+        if self.op is not None:
+            raise error('AlreadyInUse', 'Another operation is in progress')
+        finger = known_finger(kind, finger_name)
+        uid = self.uid(self.claim_user)
+        op = self.link.next_id()
+        self.kind = kind
+        self.link.call(kind, op, uid=uid, finger=finger)
+        self.op = op
+        if kind == 'verify':
+            GLib.idle_add(self.finger_selected, op)
+
+    def finger_selected(self, op):
+        if self.op == op:
+            self.VerifyFingerSelected('any')
+        return False
+
+    @dbus.service.method(
+        DEVICE_IFACE,
+        in_signature='s',
+        out_signature='',
+        sender_keyword='sender',
+        async_callbacks=('callback', 'errback'),
+    )
+    def VerifyStart(self, finger_name, sender, callback, errback):
+        self.authorized(
+            sender,
+            [VERIFY],
+            lambda: self.start(sender, 'verify', finger_name),
+            callback,
+            errback,
+        )
+
+    @dbus.service.method(DEVICE_IFACE, in_signature='', out_signature='', sender_keyword='sender')
+    def VerifyStop(self, sender):
+        self.require_claim(sender)
+        self.stop()
+
+    @dbus.service.method(
+        DEVICE_IFACE,
+        in_signature='s',
+        out_signature='',
+        sender_keyword='sender',
+        async_callbacks=('callback', 'errback'),
+    )
+    def EnrollStart(self, finger_name, sender, callback, errback):
+        self.authorized(
+            sender,
+            [ENROLL],
+            lambda: self.start(sender, 'enroll', finger_name),
+            callback,
+            errback,
+        )
+
+    @dbus.service.method(DEVICE_IFACE, in_signature='', out_signature='', sender_keyword='sender')
+    def EnrollStop(self, sender):
+        self.require_claim(sender)
+        self.stop()
+
+    @dbus.service.signal(DEVICE_IFACE, signature='s')
+    def VerifyFingerSelected(self, finger):
+        pass
+
+    @dbus.service.signal(DEVICE_IFACE, signature='sb')
+    def VerifyStatus(self, result, done):
+        pass
+
+    @dbus.service.signal(DEVICE_IFACE, signature='sb')
+    def EnrollStatus(self, result, done):
+        pass
+
+    # ---- properties ----
+
+    @dbus.service.method(dbus.PROPERTIES_IFACE, in_signature='ss', out_signature='v')
+    def Get(self, interface, prop):
+        props = self.GetAll(interface)
+        if prop not in props:
+            raise dbus.DBusException(
+                'No such property', name='org.freedesktop.DBus.Error.UnknownProperty'
+            )
+        return props[prop]
+
+    @dbus.service.method(dbus.PROPERTIES_IFACE, in_signature='s', out_signature='a{sv}')
+    def GetAll(self, interface):
+        if interface != DEVICE_IFACE:
+            raise dbus.DBusException(
+                'No such interface', name='org.freedesktop.DBus.Error.UnknownInterface'
+            )
+        return dbus.Dictionary(
+            {
+                'name': 'Validity 138a:0097',
+                'num-enroll-stages': dbus.Int32(7),
+                'scan-type': 'press',
+                'finger-present': False,
+                'finger-needed': self.op is not None,
+            },
+            signature='sv',
+        )
+
+
+class Manager(dbus.service.Object):
+    def __init__(self, bus_name):
+        super().__init__(bus_name, '/net/reactivated/Fprint/Manager')
+        self.device = Device(bus_name)
+
+    @dbus.service.method(
+        MANAGER_IFACE,
+        in_signature='',
+        out_signature='ao',
+        async_callbacks=('callback', 'errback'),
+    )
+    def GetDevices(self, callback, errback):
+        none = dbus.Array([], signature='o')
+        self.device.link.when_ready(lambda: callback([self.device]), lambda _e: callback(none))
+
+    @dbus.service.method(
+        MANAGER_IFACE,
+        in_signature='',
+        out_signature='o',
+        async_callbacks=('callback', 'errback'),
+    )
+    def GetDefaultDevice(self, callback, errback):
+        self.device.link.when_ready(lambda: callback(self.device), errback)
+
+
+def exit_when_idle(device, loop):
+    """Exit after IDLE_EXIT seconds without a claim; the driver follows."""
+    idle = 0
+
+    def tick():
+        nonlocal idle
+        in_use = device.claim_sender is not None or device.link.waiting
+        idle = 0 if in_use else idle + 30
+        if idle >= IDLE_EXIT:
+            loop.quit()
+        return True
+
+    GLib.timeout_add_seconds(30, tick)
+
+
+if __name__ == '__main__':
+    logging.basicConfig(level=logging.INFO, format='%(levelname)s: %(message)s')
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    name = dbus.service.BusName('net.reactivated.Fprint', dbus.SystemBus(), do_not_queue=True)
+    manager = Manager(name)
+    main_loop = GLib.MainLoop()
+    exit_when_idle(manager.device, main_loop)
+    pwd.getpwuid(0)  # loads what looking up users needs
+    validity_lockdown.front_end()
+    # PyGObject's own run() sets up Ctrl-C handling, which needs ioctl.
+    super(GLib.MainLoop, main_loop).run()

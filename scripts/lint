@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Static checks: Python (ruff), shell (ShellCheck). Vendored code is left alone.
+#   scripts/lint        check
+#   scripts/lint --fix  reformat Python in place
+set -euo pipefail
+
+repo=$(cd "$(dirname "$0")/.." && pwd)
+python=(src/validity-driver src/validity-fprintd src/validity_link.py src/validity_lockdown.py tests/helpers)
+if [[ ${1:-} == --fix ]]; then
+	"$repo/scripts/run" -v "$repo/src:/src/src:z" -v "$repo/tests:/src/tests:z" -- \
+		ruff format --no-cache "${python[@]}"
+fi
+"$repo/scripts/run" bash -c '
+	set -e
+	ruff check --no-cache "$@"
+	ruff format --no-cache --check "$@"
+	shellcheck -x scripts/{run,build,test,lint,fetch-firmware,check-vendor,lib/image-tag} tests/*.sh contrib/pin-and-finger/setup
+' lint "${python[@]}"

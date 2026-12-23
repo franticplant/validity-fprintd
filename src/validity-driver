@@ -1,0 +1,312 @@
+#!/usr/bin/python3 -sP
+# SPDX-License-Identifier: MIT
+"""Drives the Validity sensor for validity-fprintd.
+
+systemd starts it on the first connection to its private socket, which it
+inherits; it exits when the front end disconnects. It has no D-Bus access.
+
+Derived from python-validity's dbus-service (MIT), commit a6bbc21d. Changes: a
+private socket instead of D-Bus, no RunCmd, no protocol tracing, one operation
+at a time, stale results dropped, restart limits left to systemd.
+"""
+
+import logging
+import os
+import re
+import secrets
+import signal
+import socket
+import sys
+from threading import Lock, Thread
+
+sys.path.insert(0, '/usr/lib/validity-fprintd')
+
+from usb import core as usb_core
+
+import validity_link as link
+import validity_lockdown as lockdown
+from validitysensor import init
+from validitysensor.db import db, subtype_to_string
+from validitysensor.fingerprint_constants import finger_ids
+from validitysensor.replies import MalformedReply
+from validitysensor.sensor import RebootException, sensor
+from validitysensor.sid import sid_from_string
+from validitysensor.usb import CancelledException, usb
+
+STATE_DIR = '/var/lib/validity-fprintd'
+INSTALL_ID = STATE_DIR + '/install-id'
+MAX_FAILURES = 10  # failed captures in one operation before the sensor is restarted
+START_AGAIN = 75  # RestartForceExitStatus= in validity-driver.service
+
+
+class GiveUp(Exception):
+    pass
+
+
+# After one of these the session with the sensor cannot be trusted to continue.
+SENSOR_FAILURES = (usb_core.USBError, MalformedReply)
+
+
+def load_install_id():
+    """Random per-installation part of the user IDs stored on the sensor.
+
+    Upstream uses a constant, so prints left by an earlier owner or install
+    would count as belonging to whoever has the same uid now.
+    """
+    try:
+        with open(INSTALL_ID) as f:
+            value = f.read().strip()
+    except FileNotFoundError:
+        value = '-'.join(str(secrets.randbits(32)) for _ in range(3))
+        with open(INSTALL_ID + '.tmp', 'w') as f:
+            f.write(value + '\n')
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(INSTALL_ID + '.tmp', INSTALL_ID)
+    if not re.fullmatch(r'\d{1,10}-\d{1,10}-\d{1,10}', value):
+        raise Exception(INSTALL_ID + ' is damaged')
+    return value
+
+
+def count_foreign_users(prefix):
+    count = 0
+    for entry in db.get_user_storage(name='StgWindsor').users:
+        try:
+            count += not repr(db.get_user(entry['dbid']).identity).startswith(prefix)
+        except Exception:
+            count += 1
+    return count
+
+
+class Refused(Exception):
+    """An answer for the client: the last part of a D-Bus error name, and a text."""
+
+
+class Driver:
+    def __init__(self, conn, install_id):
+        self.conn = conn
+        self.prefix = 'S-1-5-21-%s-' % install_id
+        self.worker = None
+        self.generation = 0
+        self.lock = Lock()
+        self.failed = False
+        self.calls = {
+            'list': self.list,
+            'delete-all': self.delete_all,
+            'delete': self.delete,
+            'verify': self.verify,
+            'enroll': self.enroll,
+            'cancel': self.cancel,
+        }
+
+    def serve(self):
+        """Answer requests until the front end disconnects or the sensor fails."""
+        self.conn.send(link.encode({'event': 'ready'}))
+        while data := self.conn.recv(link.MAX_PACKET + 1):
+            request = link.parse_request(data)
+            args = {k: v for k, v in request.items() if k not in ('id', 'call')}
+            if request['call'] in ('verify', 'enroll'):
+                args['op'] = request['id']
+            try:
+                answer = {'result': self.calls[request['call']](**args)}
+            except Refused as e:
+                answer = {'error': list(e.args)}
+            except SENSOR_FAILURES:
+                logging.exception('sensor failure')
+                self.failed = True
+                answer = {'error': ['Internal', 'Sensor failure']}
+            except Exception:
+                logging.exception('%s failed', request['call'])
+                answer = {'error': ['Internal', 'Driver error']}
+            self.conn.send(link.encode({'id': request['id'], **answer}))
+            if self.failed:
+                break
+
+    def fatal(self):
+        self.failed = True
+        self.conn.shutdown(socket.SHUT_RD)  # ends serve()
+
+    def identity(self, uid):
+        return sid_from_string(self.prefix + str(uid))
+
+    def record(self, uid):
+        return db.lookup_user(self.identity(uid))
+
+    def cancel(self):
+        with self.lock:
+            self.generation += 1
+        if self.worker is not None and self.worker.is_alive():
+            sensor.cancel()
+
+    def start_worker(self, event, op, fn):
+        self.cancel()
+        if self.worker is not None:
+            self.worker.join(5)
+            if self.worker.is_alive():
+                raise Refused('AlreadyInUse', 'Sensor is still busy')
+        usb.cancel = False
+        generation = self.generation
+
+        def emit(status):
+            # Drop anything produced by an operation that was cancelled meanwhile.
+            message = {
+                'event': event,
+                'op': op,
+                'status': status,
+                'done': link.STATUSES[event][status],
+            }
+            with self.lock:
+                if generation == self.generation:
+                    try:
+                        self.conn.send(link.encode(message))
+                    except OSError as e:
+                        logging.info('front end is gone: %s', e)
+
+        self.worker = Thread(target=fn, args=(emit,), daemon=True)
+        self.worker.start()
+
+    def list(self, uid):
+        usr = self.record(uid)
+        names = [] if usr is None else [subtype_to_string(f['subtype']) for f in usr.fingers]
+        return [name for name in names if name in link.HANDS]
+
+    def delete_all(self, uid):
+        usr = self.record(uid)
+        if usr is not None:
+            db.del_record(usr.dbid)
+
+    def delete(self, uid, finger):
+        usr = self.record(uid)
+        index = finger_ids.get(finger)
+        ids = [] if usr is None else [f['dbid'] for f in usr.fingers if f['subtype'] == index]
+        if not ids:
+            raise Refused('NoEnrolledPrints', 'That finger is not enrolled')
+        for dbid in ids:
+            db.del_record(dbid)
+
+    def verify(self, uid, finger, op):
+        usr = self.record(uid)
+        if usr is None or not usr.fingers:
+            raise Refused('NoEnrolledPrints', 'No enrolled prints found')
+
+        def run(emit):
+            failures = 0
+
+            def retry(_e):
+                nonlocal failures
+                failures += 1
+                if failures >= MAX_FAILURES:
+                    raise GiveUp()
+                emit('verify-retry-scan')
+
+            try:
+                matched, index, _ = sensor.identify(retry)
+                # The finger it names must be one this user enrolled.
+                known = any(f['subtype'] == index for f in usr.fingers)
+                emit('verify-match' if matched == usr.dbid and known else 'verify-no-match')
+            except CancelledException:
+                pass
+            except (*SENSOR_FAILURES, GiveUp):
+                logging.exception('Sensor failure during verify')
+                emit('verify-disconnected')
+                self.fatal()
+            except Exception as e:
+                logging.info('verify: %s', e)
+                emit('verify-no-match')
+
+        self.start_worker('verify', op, run)
+
+    def enroll(self, uid, finger, op):
+        identity = self.identity(uid)
+        index = finger_ids.get(finger)
+        if index is None or not 1 <= index <= 10:
+            raise Refused('InvalidFingername', 'Unknown finger name')
+        usr = self.record(uid)
+        if usr is not None and any(f['subtype'] == index for f in usr.fingers):
+            raise Refused('Internal', 'That finger is already enrolled; delete it first')
+
+        def undo():
+            # A cancel can land just after the sensor stored the new print.
+            try:
+                saved = db.lookup_user(identity)
+                for f in saved.fingers if saved is not None else []:
+                    if f['subtype'] == index:
+                        db.del_record(f['dbid'])
+            except Exception:
+                logging.exception('could not clean up after cancelled enroll')
+                self.fatal()
+
+        def run(emit):
+            failures = 0
+
+            def progress(_rsp, e):
+                nonlocal failures
+                if e is None:
+                    failures = 0
+                    emit('enroll-stage-passed')
+                    return
+                failures += 1
+                if failures >= MAX_FAILURES:
+                    raise GiveUp()
+                emit('enroll-retry-scan')
+
+            try:
+                sensor.enroll(identity, index, progress)
+                emit('enroll-completed')
+            except CancelledException:
+                undo()
+            except (*SENSOR_FAILURES, GiveUp):
+                logging.exception('Sensor failure during enroll')
+                emit('enroll-disconnected')
+                self.fatal()
+            except Exception:
+                logging.exception('enroll failed')
+                undo()
+                emit('enroll-failed')
+
+        self.start_worker('enroll', op, run)
+
+
+def inherited_socket():
+    if os.environ.get('LISTEN_PID') != str(os.getpid()) or os.environ.get('LISTEN_FDS') != '1':
+        raise SystemExit('must be started by validity-driver.socket')
+    return socket.socket(fileno=3)
+
+
+def main():
+    logging.basicConfig(level=logging.INFO, format='%(levelname)s: %(message)s')
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    listener = inherited_socket()
+    lockdown.driver_loaded()
+
+    try:
+        init.open()
+    except RebootException:
+        logging.info('Sensor is rebooting after setup; systemd will start this service again')
+        return START_AGAIN
+
+    conn, _ = listener.accept()
+    driver = Driver(conn, load_install_id())
+    foreign = count_foreign_users(driver.prefix)
+    if foreign:
+        logging.warning(
+            'The sensor holds prints for %d user(s) from another installation. They '
+            'cannot log in here, but may make your finger fail to match. Reset '
+            'fingerprint data in the BIOS to clear them.',
+            foreign,
+        )
+    lockdown.driver_ready()
+    logging.info('ready')
+    try:
+        driver.serve()
+    except ConnectionError as e:
+        logging.info('front end is gone: %s', e)
+    finally:
+        driver.cancel()
+        if driver.worker is not None:
+            driver.worker.join(3)
+    return 1 if driver.failed else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

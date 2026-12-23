@@ -1,0 +1,14 @@
+[Unit]
+Description=Stop the fingerprint driver across suspend
+Before=sleep.target
+StopWhenUnneeded=yes
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=-/usr/bin/systemctl stop validity-driver.socket validity-driver.service
+ExecStop=-/usr/bin/systemctl reset-failed validity-driver.socket validity-driver.service
+ExecStop=-/usr/bin/systemctl --no-block start validity-driver.socket
+
+[Install]
+WantedBy=sleep.target

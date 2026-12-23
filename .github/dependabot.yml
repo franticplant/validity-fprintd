@@ -1,0 +1,20 @@
+# Keeps the pinned action SHAs and the build image's base moving. Updates are
+# merged by hand: this package takes part in login decisions.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    commit-message:
+      prefix: ".github:"
+    groups:
+      actions:
+        patterns: ["*"]
+
+  - package-ecosystem: "docker"
+    directory: "/build"
+    schedule:
+      interval: "weekly"
+    commit-message:
+      prefix: "build:"

@@ -1,0 +1,41 @@
+[Unit]
+Description=Validity 138a:0097 fingerprint sensor driver
+Requires=validity-driver.socket
+After=validity-driver.socket systemd-udevd.service
+StartLimitIntervalSec=180
+StartLimitBurst=6
+
+[Service]
+Type=simple
+User=validity-driver
+ExecStart=/usr/libexec/validity-driver
+# Started by the first connection; exits when the front end disconnects. The
+# sensor reboots after pairing and after firmware upload: status 75 asks for
+# another start once it is back.
+Restart=on-failure
+RestartForceExitStatus=75
+RestartSec=5
+TimeoutStopSec=15
+# Part of the pairing key. Only root can read it, so systemd passes it on.
+LoadCredential=product_serial:/sys/class/dmi/id/product_serial
+StateDirectory=validity-fprintd
+StateDirectoryMode=0700
+SELinuxContext=system_u:system_r:validity_driver_t:s0
+# libusb needs netlink. The socket is inherited, so AF_UNIX is not needed.
+RestrictAddressFamilies=AF_NETLINK
+# Only the fingerprint sensor (udev symlink), no other USB device.
+DevicePolicy=closed
+DeviceAllow=/dev/validity-sensor rw
+# Only what these programs were seen to use, with close relatives that another
+# version of glibc or Python may pick instead. tests/enforcing.sh runs with it.
+SystemCallFilter=
+SystemCallFilter=access arch_prctl brk clock_getres clock_gettime clock_nanosleep clone clone3 close close_range
+SystemCallFilter=dup dup2 dup3 epoll_create1 epoll_ctl epoll_pwait epoll_wait eventfd2 execve exit exit_group faccessat
+SystemCallFilter=faccessat2 fcntl fstat fstatfs futex getcwd getdents64 getegid geteuid getgid getpeername getpid
+SystemCallFilter=getrandom getresgid getresuid getsockname getsockopt gettid getuid ioctl lseek lstat madvise mmap
+SystemCallFilter=mprotect mremap munmap nanosleep newfstatat open openat pipe2 poll ppoll prctl pread64 prlimit64 read
+SystemCallFilter=readlink readlinkat recvfrom recvmsg restart_syscall rseq rt_sigaction rt_sigprocmask rt_sigreturn
+SystemCallFilter=sched_getaffinity sched_yield seccomp sendmsg sendto set_robust_list set_tid_address setsockopt shutdown
+SystemCallFilter=sigaltstack socket stat statfs statx sysinfo tgkill timerfd_create timerfd_settime uname write writev
+# Its socket, and its files.
+SystemCallFilter=accept accept4 bind fdatasync fsync ftruncate mkdir rename renameat renameat2 umask unlink

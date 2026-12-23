@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Runs the test suites against the package in dist/, in parallel and offline.
+#
+#   scripts/build && scripts/test
+#   scripts/test access faults      only these suites
+#
+# Suites (tests/):
+#   access   who may register, enroll and verify; PAM accepts and refuses
+#   faults   crashes, cancels and prints from an earlier installation
+#   lockdown the filters the daemons put on themselves
+#   parsers  malformed and random messages from the sensor and on the socket
+#   pin      contrib/pin-and-finger: password, or PIN and finger
+#   policy   the SELinux module installs and labels the right files
+#   sandbox  the shipped units start under systemd with every restriction on
+#
+# sandbox needs a kernel where root may create namespaces. Locally that is a
+# microVM (podman's krun runtime). SANDBOX=privileged uses a rootful privileged
+# container instead; only for a throwaway machine such as a CI runner.
+set -euo pipefail
+
+repo=$(cd "$(dirname "$0")/.." && pwd)
+suites=("$@")
+[[ $# -gt 0 ]] || suites=(access faults lockdown parsers pin policy sandbox)
+compgen -G "$repo/dist/validity-fprintd-[0-9]*.rpm" >/dev/null || { echo "run scripts/build first" >&2; exit 2; }
+
+logs=$(mktemp -d)
+trap 'rm -rf "$logs"' EXIT
+
+suite() {
+	local script=/src/tests/$1.sh
+	if [[ $1 != sandbox ]]; then
+		timeout 120 "$repo/scripts/run" bash "$script"
+	elif [[ ${SANDBOX:-microvm} == privileged ]]; then
+		sudo timeout 120 podman run --rm --privileged --network=none -v "$repo:/src:ro" \
+			"$("$repo/scripts/lib/image-tag" "$repo")" bash "$script"
+	else
+		# The guest kernel and systemd write their boot log to the console.
+		timeout 60 "$repo/scripts/run" --runtime krun -- bash "$script" 2>&1 |
+			grep -v init_or_kernel
+	fi
+}
+
+"$repo/scripts/run" true # build the image once, before the suites need it
+declare -A jobs
+for name in "${suites[@]}"; do
+	suite "$name" >"$logs/$name" 2>&1 &
+	jobs[$name]=$!
+done
+failed=0
+for name in "${suites[@]}"; do
+	status=ok
+	wait "${jobs[$name]}" || { status=FAILED; failed=1; }
+	echo "== $name: $status"
+	cat "$logs/$name"
+done
+exit "$failed"
