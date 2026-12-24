@@ -114,7 +114,7 @@ and takes over again. The pairing on the sensor remains.
 | Malformed messages | Random and altered messages to every strict parser, and a simulated encrypted session |
 | Pairing, firmware upload, enrolling | Worked on one ThinkPad P51 with an earlier version |
 | Verifying | Works on that laptop with the current design and SELinux enforcing |
-| Suspend and resume | Not tested |
+| Suspend and resume | Worked once on that laptop, a short sleep with the reader in use just before |
 
 Only `138a:0097` is supported. The vendored library knows related sensors, but the units and the udev
 rule deliberately do not.
@@ -146,6 +146,8 @@ scripts/check-vendor          # the vendored library is exactly upstream
 ```
 
 The `sandbox` suite boots systemd in a microVM and needs Podman's `krun` runtime (`crun-krun`).
+
+Report vulnerabilities [privately](SECURITY.md).
 
 More: [architecture](docs/design/0001-architecture.md),
 [threat model](docs/security/0001-threat-model.md).

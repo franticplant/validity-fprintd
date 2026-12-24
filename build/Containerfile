@@ -6,7 +6,7 @@
 # old ones: the tests are meant to run against what a Fedora 45 host has today.
 # The image tag hashes this file (scripts/lib/image-tag), so editing it builds
 # a new image; `podman rmi` the old one to pick up package updates.
-FROM registry.fedoraproject.org/fedora@sha256:c43c5abe084915c80171952dfd28c7e1d24a3e5346c33b41e0585edb62c24256
+FROM registry.fedoraproject.org/fedora:45@sha256:c43c5abe084915c80171952dfd28c7e1d24a3e5346c33b41e0585edb62c24256
 
 RUN dnf -y -q install --setopt=install_weak_deps=False \
       rpm-build python3-devel systemd-rpm-macros patch \

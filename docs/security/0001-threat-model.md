@@ -80,7 +80,7 @@ what protects a stolen machine; a fingerprint does not unlock it.
 
 ## Known gaps
 
-- Suspend and resume are untested, and hardware runs come from a single laptop.
+- Suspend and resume have been tried once, and hardware runs come from a single laptop.
 - The enforcing suite needs a virtual machine that CI does not build yet.
 - The authors of the code also wrote the tests.
 - Replies read at start-up and while pairing are parsed by upstream's code, not the strict parsers.

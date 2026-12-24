@@ -1,11 +1,17 @@
-# Keeps the pinned action SHAs and the build image's base moving. Updates are
-# merged by hand: this package takes part in login decisions.
+# Keeps the pinned action SHAs and the build image's base moving. Each update is
+# a pull request that merges itself once CI passes (dependabot-auto-merge.yml).
+# This package takes part in login decisions, so a new version waits a week
+# first: most malicious releases are found and pulled within days.
+#
+# The vendored driver library is not covered. It changes by hand only.
 version: 2
 updates:
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 7
     commit-message:
       prefix: ".github:"
     groups:
@@ -18,3 +24,6 @@ updates:
       interval: "weekly"
     commit-message:
       prefix: "build:"
+    ignore: # moving to the next Fedora is a decision, not an update
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
