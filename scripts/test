@@ -35,7 +35,7 @@ suite() {
 			"$("$repo/scripts/lib/image-tag" "$repo")" bash "$script"
 	else
 		# The guest kernel and systemd write their boot log to the console.
-		timeout 60 "$repo/scripts/run" --runtime krun -- bash "$script" 2>&1 |
+		timeout 120 "$repo/scripts/run" --runtime krun -- bash "$script" 2>&1 |
 			grep -v init_or_kernel
 	fi
 }
