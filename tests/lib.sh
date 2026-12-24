@@ -81,5 +81,11 @@ start_stack() {
 	"${wx[@]}" setpriv --reuid validity-fprintd --regid validity-fprintd --clear-groups \
 		/usr/libexec/validity-fprintd >/tmp/fprintd.log 2>&1 &
 	front_pid=$!
-	sleep 1
+	# A request before it is on the bus would reach /bin/false instead.
+	for _ in {1..100}; do
+		busctl --system call org.freedesktop.DBus / org.freedesktop.DBus NameHasOwner s \
+			net.reactivated.Fprint 2>/dev/null | grep -q true && return
+		sleep 0.1
+	done
+	echo "the front end did not start" >&2
 }
