@@ -3,8 +3,8 @@
 Fingerprint login on Fedora for the Validity `138a:0097` sensor, the one in ThinkPads of the T470 and
 P51 generation that Fedora's own `fprintd` does not support. It packages the reverse-engineered
 [python-validity](https://github.com/uunicorn/python-validity) driver behind a rewritten D-Bus front
-end, and runs the two in **separate, tightly confined sandboxes**: own users, own SELinux domains, two
-layers of system call filters, no network and no capabilities. [What each may do](#sandbox).
+end, and locks the two into **separate sandboxes, far tighter than the stock daemon's**: about 35 SELinux
+rules each instead of 557, no root, no network, no starting programs. [The numbers](#sandbox).
 
 The usual companion to that driver, open-fprintd, lets **any local process register itself as the
 fingerprint reader**. The reader decides whether a finger matched, so with fingerprint `sudo` enabled
@@ -45,32 +45,47 @@ Prints are stored and compared on the sensor. What the two daemons must get righ
 
 ## Sandbox
 
-The driver talks to a USB device with closed firmware; the front end answers every local user. Each is
-confined as if the other, or the device, were hostile.
+**Assume the driver gets hijacked.** It parses data from a closed USB device, so that is the case this
+is built for. An attacker in full control of it finds: no network, no root, no other hardware, no program
+to start, no file to open for writing, and one socket that takes six kinds of message.
 
-| | Front end | Driver |
-|---|---|---|
-| Runs as | `validity-fprintd` | `validity-driver` |
-| Devices | None, except reading the clock | The fingerprint sensor only |
-| Talks to | D-Bus, polkit, the driver's socket | The front end's socket, nothing else |
-| Files it can write | None | Its own state directory, until it is ready; then none |
-| `ioctl` | None | Nine USB requests |
-| Network, capabilities, new programs | None | None |
+How that compares with the `fprintd` Fedora ships, which is itself sandboxed:
 
-The layers, each enforced separately, so that a gap in one is not a way out:
+| | Fedora's `fprintd` | Front end | Driver |
+|---|---|---|---|
+| Runs as | root | own user | own user |
+| SELinux allow rules | 557 | **32** | **39** |
+| System calls allowed | 315 | **92** | **102**, fewer once running |
+| Hardware | Every USB device, and more | **None** | **One sensor**, nine USB requests |
+| Internet sockets | Allowed | **None** | **None** |
+| Starting programs | Allowed | **Killed** | **Killed** |
+| Opening files for writing | Its state and temporary files | **None** | **None** once ready |
+| `systemd-analyze security`, 0 is best | 5.2 | **0.2** | **0.4** |
 
-- **SELinux**: one domain per daemon, outside Fedora's broad base permissions. Without the policy the
-  services refuse to start.
-- **systemd**: own network, mount and IPC namespaces, a read-only system, no home directories, no
-  executable memory outside `/usr`, and about 100 allowed system calls each.
-- **A second seccomp filter** that each daemon puts on itself once running. It checks arguments, which
-  a list of names cannot. Trying to start a program or a process kills the daemon.
-- **Strict messages**: the private socket carries six requests; anything else ends the connection.
-- **On demand**: both exit after five idle minutes.
+<sub>Measured on Fedora 45, December 2026. Fedora's daemon supports many readers in one process
+and needs more access for that; the comparison shows what this one sensor can do without.</sub>
 
-`systemd-analyze security` rates the driver 0.4 and the front end 0.2 out of 10 (lower is better).
-The sandbox limits what a hijacked daemon can reach. It cannot stop one from claiming that a finger
-matched: that takes a second factor, such as [PIN and finger](contrib/pin-and-finger/setup).
+Getting out means getting past every layer, not one:
+
+1. **Two processes.** The half that talks to users cannot touch the sensor. The half that touches the
+   sensor cannot talk to users, or to D-Bus.
+2. **Strict parsing.** Requests, and the sensor's replies about matches, prints and scans, are read
+   whole and checked before use. A malformed one ends the session.
+3. **SELinux.** A domain each, written from nothing instead of on top of Fedora's base permissions.
+   Without the policy the services refuse to start.
+4. **systemd.** Own network, mount and IPC namespaces, no capabilities, a read-only system, no home
+   directories, no executable memory outside `/usr`.
+5. **Two system call filters.** systemd's list of names, then a stricter one each daemon locks onto
+   itself once running. That one checks arguments and cannot be taken off again.
+6. **Off when idle.** Both exit after five minutes without a client.
+
+**Tested, not just configured:** the [suites](tests/) act as a hijacked daemon and try to start
+programs, open other USB devices, read password hashes, reach D-Bus and create files. The part that
+needs SELinux enforcing runs in a virtual machine and is not in CI yet.
+
+**What it does not stop:** root, a kernel bug, or a hijacked daemon *claiming* that a finger matched.
+That last one takes a second factor, such as [PIN and finger](contrib/pin-and-finger/setup). More in
+the [threat model](docs/security/0001-threat-model.md).
 
 ## What is different from upstream
 
