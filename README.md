@@ -55,7 +55,7 @@ How that compares with the `fprintd` Fedora ships, which is itself sandboxed:
 |---|---|---|---|
 | Runs as | root | own user | own user |
 | SELinux allow rules | 557 | **32** | **39** |
-| System calls allowed | 315 | **92** | **102**, fewer once running |
+| System calls allowed, of 386 | 315 | **113** | **123**, fewer once running |
 | Hardware | Every USB device, and more | **None** | **One sensor**, nine USB requests |
 | Internet sockets | Allowed | **None** | **None** |
 | Starting programs | Allowed | **Killed** | **Killed** |
