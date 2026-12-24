@@ -3,7 +3,8 @@
 Fingerprint login on Fedora for the Validity `138a:0097` sensor, the one in ThinkPads of the T470 and
 P51 generation that Fedora's own `fprintd` does not support. It packages the reverse-engineered
 [python-validity](https://github.com/uunicorn/python-validity) driver behind a rewritten D-Bus front
-end, and confines both with SELinux and systemd.
+end, and runs the two in **separate, tightly confined sandboxes**: own users, own SELinux domains, two
+layers of system call filters, no network and no capabilities. [What each may do](#sandbox).
 
 The usual companion to that driver, open-fprintd, lets **any local process register itself as the
 fingerprint reader**. The reader decides whether a finger matched, so with fingerprint `sudo` enabled
@@ -42,6 +43,35 @@ flowchart LR
 
 Prints are stored and compared on the sensor. What the two daemons must get right is *whose* match it was and *who* is allowed to ask.
 
+## Sandbox
+
+The driver talks to a USB device with closed firmware; the front end answers every local user. Each is
+confined as if the other, or the device, were hostile.
+
+| | Front end | Driver |
+|---|---|---|
+| Runs as | `validity-fprintd` | `validity-driver` |
+| Devices | None, except reading the clock | The fingerprint sensor only |
+| Talks to | D-Bus, polkit, the driver's socket | The front end's socket, nothing else |
+| Files it can write | None | Its own state directory, until it is ready; then none |
+| `ioctl` | None | Nine USB requests |
+| Network, capabilities, new programs | None | None |
+
+The layers, each enforced separately, so that a gap in one is not a way out:
+
+- **SELinux**: one domain per daemon, outside Fedora's broad base permissions. Without the policy the
+  services refuse to start.
+- **systemd**: own network, mount and IPC namespaces, a read-only system, no home directories, no
+  executable memory outside `/usr`, and about 100 allowed system calls each.
+- **A second seccomp filter** that each daemon puts on itself once running. It checks arguments, which
+  a list of names cannot. Trying to start a program or a process kills the daemon.
+- **Strict messages**: the private socket carries six requests; anything else ends the connection.
+- **On demand**: both exit after five idle minutes.
+
+`systemd-analyze security` rates the driver 0.4 and the front end 0.2 out of 10 (lower is better).
+The sandbox limits what a hijacked daemon can reach. It cannot stop one from claiming that a finger
+matched: that takes a second factor, such as [PIN and finger](contrib/pin-and-finger/setup).
+
 ## What is different from upstream
 
 | | python-validity + open-fprintd | Here |
@@ -55,18 +85,11 @@ Prints are stored and compared on the sensor. What the two daemons must get righ
 | Logging | Decrypted sensor traffic | Events only |
 | SELinux | Unconfined | One narrow domain per daemon, or the service does not start |
 | Runs as | root | Two separate system users |
-| Sandbox | None | See below |
+| Sandbox | None | [Several layers](#sandbox) |
 
 It also fixes a handshake that failed about once in 128 attempts, a lost-cancel race, and commands
 from two threads getting each other's replies. Each change to the driver library is a commented patch
 in [`patches/`](patches/).
-
-Both start on demand and exit after five idle minutes. They run without capabilities, in their own
-network, mount and IPC namespaces, with a read-only system and no executable memory outside `/usr`.
-systemd allows each about 100 system calls by name. Once running, each adds its own filter on
-arguments: no new programs or processes, no writing files, and `ioctl` only in the driver, for nine
-USB requests. The driver can open the fingerprint sensor and no other device.
-`systemd-analyze security` rates the driver 0.4 and the front end 0.2 out of 10 (lower is better).
 
 ## Install
 
