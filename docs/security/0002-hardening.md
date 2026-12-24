@@ -112,7 +112,8 @@ device number when it reboots, so the driver exits and is started again instead 
 
 Fedora's `fprintd` may make 315 of the 386 system calls. Here there are two filters.
 
-**systemd's, by name.** 102 for the driver and 92 for the front end, taken from watching them run, plus
+**systemd's, by name.** 123 for the driver and 113 for the front end: 102 and 92 listed in the units, and 21
+basic ones systemd always adds. The lists come from watching the daemons run, plus
 close relatives that another glibc or Python version may pick. Everything else fails with `EPERM`. It
 has to allow what starting up takes, `execve` included.
 
