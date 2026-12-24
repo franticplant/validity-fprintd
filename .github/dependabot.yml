@@ -1,5 +1,5 @@
 # Keeps the pinned action SHAs and the build image's base moving. Each update is
-# a pull request that merges itself once CI passes (dependabot-auto-merge.yml).
+# a pull request that merges itself once CI passes (dependabot-auto-merge.yml, nightly).
 # This package takes part in login decisions, so a new version waits a week
 # first: most malicious releases are found and pulled within days.
 #
