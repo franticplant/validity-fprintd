@@ -65,7 +65,9 @@ How that compares with the `fprintd` Fedora ships, which is itself sandboxed:
 <sub>Measured on Fedora 45, December 2026. Fedora's daemon supports many readers in one process
 and needs more access for that; the comparison shows what this one sensor can do without.</sub>
 
-Getting out means getting past every layer, not one:
+Getting out means getting past every layer, not one. The
+**[hardening reference](docs/security/0002-hardening.md)** lists every restriction with its reason, its
+test, what a hijacked daemon could still do, and commands to check it yourself.
 
 1. **Two processes.** The half that talks to users cannot touch the sensor. The half that touches the
    sensor cannot talk to users, or to D-Bus.
@@ -188,7 +190,8 @@ The `sandbox` suite boots systemd in a microVM and needs Podman's `krun` runtime
 Report vulnerabilities [privately](SECURITY.md).
 
 More: [architecture](docs/design/0001-architecture.md),
-[threat model](docs/security/0001-threat-model.md).
+[threat model](docs/security/0001-threat-model.md),
+[hardening reference](docs/security/0002-hardening.md).
 
 ## License
 

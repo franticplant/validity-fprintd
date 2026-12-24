@@ -71,32 +71,11 @@ deleted: that is the operator's decision, made in the BIOS.
 
 ## Sandbox
 
-`packaging/systemd/hardening.conf` applies to both services. Choices that are not obvious:
+Each daemon has its own user, SELinux domain, systemd restrictions and system call filters. The
+[hardening reference](../security/0002-hardening.md) lists all of them, with reasons and proof.
 
-- **`SELinuxContext=`** names the domain explicitly instead of relying on the file label. If the
-  module is missing the service fails to start rather than running unconfined.
-- **Two new SELinux domains** instead of Fedora's `fprintd_t`, which allows running programs and much
-  else these services do not use. The sensor's device node, the state directory and the socket have
-  their own types. Only domains that log people in, and ordinary users, may message the front end.
-- **`PrivateNetwork=` and the socket families** overlap on purpose. systemd continues without the
-  namespace when it cannot create one, so the family filter is what guarantees no internet sockets.
-- **`DeviceAllow=/dev/validity-sensor`** is a udev symlink. systemd resolves it when the service
-  starts, and the sensor gets a new device number whenever it reboots, so the driver exits and is
-  restarted instead of reopening the device.
-- **Two system call filters.** systemd's must allow what starting up takes. `src/validity_lockdown.py`
-  then takes that away and looks at arguments, which a list of names cannot. The front end applies its
-  filter once it is on D-Bus. The driver applies one before it first talks to the sensor and another
-  when it is ready. Things the daemons never do kill the process; things a library may merely try fail
-  with an error. `clone3` hides its flags from filters, so it is answered with "not implemented" and
-  glibc uses `clone`.
-- **SELinux types outside the `domain` attribute**, which would bring in Fedora's broad base
-  permissions. What the daemons need is written out instead.
-- **libusb is loaded by soname** because pyusb's default lookup runs `ldconfig` and a compiler.
-
-- **The serial number** is part of the pairing key and readable by root only. systemd passes that one
-  value to the driver as a credential.
-- **Own users** because other services trust uid 0 even when it has no capabilities. The udev rule
-  gives the sensor to the driver's user, mode 0600.
+One choice in the code follows from them: libusb is loaded by soname, because pyusb's default lookup
+runs `ldconfig` and a compiler, and neither daemon may start a program.
 
 ## Lifecycle
 
