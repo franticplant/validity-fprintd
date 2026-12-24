@@ -1,5 +1,5 @@
 ; Two domains, one per daemon. Neither may execute another program, and only
-; the front end may use D-Bus. docs/design/0001-architecture.md has the reasons.
+; the front end may use D-Bus. docs/security/0002-hardening.md has the reasons.
 
 ; ---- types ----
 (type validity_fprintd_t)
