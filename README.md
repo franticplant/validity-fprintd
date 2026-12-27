@@ -110,7 +110,8 @@ in [`patches/`](patches/).
 
 ## Install
 
-There is no release yet. Build it on the machine that will use it:
+[Releases](https://github.com/franticplant/validity-fprintd/releases) are previews without the firmware.
+Build both packages on the machine that will use them:
 
 ```sh
 scripts/build --with-firmware
